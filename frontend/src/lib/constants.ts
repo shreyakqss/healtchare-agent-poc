@@ -57,6 +57,16 @@ export const ATTACHMENT_KINDS = [
   { id: "other", label: "Other document" },
 ] as const;
 
+/** Mirror backend `MAX_UPLOAD_MB` and `attachment_service.MAX_BATCH_FILES`; the server enforces both. */
+export const MAX_UPLOAD_MB = 5;
+export const MAX_BATCH_FILES = 10;
+export const ATTACHMENT_ACCEPT = ".pdf,.txt,.md,.png,.jpg,.jpeg,.webp,.gif";
+
+/** Why a file cannot be attached, checked before upload so a large file is not sent at all. */
+export function uploadProblem(file: File): string | null {
+  return file.size > MAX_UPLOAD_MB * 1024 * 1024 ? `Over the ${MAX_UPLOAD_MB} MB limit` : null;
+}
+
 export function attachmentKindLabel(kind: string): string {
   return ATTACHMENT_KINDS.find((k) => k.id === kind)?.label ?? kind;
 }

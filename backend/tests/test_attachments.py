@@ -176,6 +176,81 @@ def test_document_resolved_after_chat_closed_fires_prescreen(client, monkeypatch
     assert fired == [cid]
 
 
+def _upload_batch(client, case_id: str, items: list[tuple[str, bytes, str]]):
+    files = [("files", (name, io.BytesIO(content), "text/plain")) for name, content, _ in items]
+    data = {"kinds": [kind for _, _, kind in items], "uploaded_by": "patient"}
+    return client.post(f"{BASE}/cases/{case_id}/attachments/batch", files=files, data=data)
+
+
+def test_batch_upload_stores_each_file_with_its_own_kind(client):
+    _, cid = new_identified_session(client)
+    res = _upload_batch(client, cid, [
+        ("cbc.txt", b"haemoglobin result normal", "lab_report"),
+        ("xray.txt", b"chest x-ray impression clear", "radiology"),
+        ("letter.txt", b"please see this patient", "other"),
+    ])
+    assert res.status_code == 201, res.text
+    assert [(a["filename"], a["kind"]) for a in res.json()] == [
+        ("cbc.txt", "lab_report"), ("xray.txt", "radiology"), ("letter.txt", "other"),
+    ]
+    uploaded = [e for e in client.get(f"{BASE}/cases/{cid}/audit").json() if e["action"] == "attachment.uploaded"]
+    assert len(uploaded) == 3
+
+
+def test_batch_upload_refuses_whole_batch_when_one_file_is_bad(client, monkeypatch):
+    monkeypatch.setattr("app.services.attachments.settings.MAX_UPLOAD_MB", 1)
+    _, cid = new_identified_session(client)
+    res = _upload_batch(client, cid, [
+        ("ok.txt", b"result normal", "lab_report"),
+        ("big.txt", b"x" * (1024 * 1024 + 10), "lab_report"),
+    ])
+    assert res.status_code == 400
+    assert "big.txt" in res.json()["detail"]
+    with db_session() as db:
+        assert case_repo.attachments(db, uuid.UUID(cid)) == []
+
+
+def test_batch_upload_rejects_unknown_kind_and_kind_count_mismatch(client):
+    _, cid = new_identified_session(client)
+    assert _upload_batch(client, cid, [("a.txt", b"x", "not_a_kind")]).status_code == 400
+    files = [("files", ("a.txt", io.BytesIO(b"x"), "text/plain")), ("files", ("b.txt", io.BytesIO(b"y"), "text/plain"))]
+    res = client.post(f"{BASE}/cases/{cid}/attachments/batch", files=files, data={"kinds": ["lab_report"]})
+    assert res.status_code == 422
+
+
+def test_batch_upload_fires_prescreen_once_after_every_file_is_stored(client, monkeypatch):
+    """The batch resolves the last required document; pre-screening must start after all of
+    it is stored, not after the first file, so the reads see every file."""
+    from app.agents.schemas import MedicationCandidatesResult
+
+    require_attachments(monkeypatch, *REQUIRED_KINDS)
+    seen: list[int] = []
+
+    async def fake_run_prescreen(case_id, **_) -> None:
+        with db_session() as db:
+            seen.append(len(case_repo.attachments(db, uuid.UUID(str(case_id)))))
+
+    async def no_medications(text: str) -> MedicationCandidatesResult:
+        return MedicationCandidatesResult(medications=[])
+
+    monkeypatch.setattr("app.services.workflow_jobs.run_prescreen", fake_run_prescreen)
+    monkeypatch.setattr("app.services.attachment_service.extract_medications", no_medications)
+
+    sid, cid = new_identified_session(client)
+    assert _complete_chat(client, sid)["intake_complete"] is True
+    res = _upload_batch(client, cid, [
+        ("cbc.txt", b"haemoglobin result normal", "lab_report"),
+        ("rx.txt", b"amoxicillin 500 mg tablet twice daily", "prescription"),
+        ("xray.txt", b"chest x-ray impression clear", "radiology"),
+    ])
+    assert res.status_code == 201, res.text
+    for _ in range(20):
+        if seen:
+            break
+        time.sleep(0.1)
+    assert seen == [3]
+
+
 def test_chat_completion_fires_prescreen_with_mix_of_upload_and_skip(client, monkeypatch):
     require_attachments(monkeypatch, *REQUIRED_KINDS)
     fired: list[str] = []

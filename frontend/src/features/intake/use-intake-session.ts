@@ -2,7 +2,7 @@
 
 import { useCallback, useRef, useState } from "react";
 import { ApiError, casesApi, intakeApi } from "@/lib/api";
-import type { ActiveIntake, Attachment, IdentityFormRequest, PatientCase, PreviousVisit, SessionResponse, VisitType } from "@/lib/api";
+import type { ActiveIntake, Attachment, IdentityFormRequest, PatientCase, PreviousVisit, SessionResponse, StopQuestionsResponse, VisitType } from "@/lib/api";
 import { ATTACHMENT_KINDS } from "@/lib/constants";
 import { formatDate } from "@/lib/utils";
 
@@ -36,9 +36,18 @@ export interface IntakeState {
   pastAttachments: Attachment[];
   skippedKinds: Record<string, string | null>; // kind -> reason given, if any
   uploading: boolean;
+  // The patient may stop the focused history now (enough questions asked, backend decides).
+  canStopQuestions: boolean;
+  stoppingQuestions: boolean;
+  // The AI judged the history not yet enough (or could not check): the patient chooses.
+  stopWarning: StopQuestionsResponse | null;
 }
 
 let nextId = 1;
+
+// Pre-screening normally settles in seconds; give up after ~3 minutes ("Check for updates" remains).
+const POLL_INTERVAL_MS = 2000;
+const POLL_MAX_ATTEMPTS = 90;
 
 /** The assistant's first line: the clinic greeting, or for a follow-up, the visit it is about. */
 export function openingFor(greeting: string, previous: PreviousVisit | null): string {
@@ -87,6 +96,9 @@ export function useIntakeSession(greeting: string, initialActive: ActiveIntake |
     pastAttachments: initialActive?.past_attachments ?? initialPastAttachments,
     skippedKinds: Object.fromEntries((initialActive?.skipped_attachment_kinds ?? []).map((kind) => [kind, null])),
     uploading: false,
+    canStopQuestions: Boolean(initialActive?.can_stop_questions) && !initialActive?.intake_complete,
+    stoppingQuestions: false,
+    stopWarning: null,
   });
   const sessionRef = useRef<{ sessionId: string; caseId: string; consented: boolean } | null>(
     initialActive
@@ -98,8 +110,33 @@ export function useIntakeSession(greeting: string, initialActive: ActiveIntake |
       : null,
   );
   const lastSentRef = useRef<string | null>(null);
+  const followRef = useRef(0);
 
   const patch = useCallback((p: Partial<IntakeState>) => setState((s) => ({ ...s, ...p })), []);
+
+  /** Pre-screening (department, doctors, slots) runs in the background once intake closes, so the
+   * first fetch usually lands while the case is still ANALYZING with no routing yet. Keep fetching
+   * until it settles, so the doctor/slot picker appears on its own instead of after a reload. A newer
+   * call supersedes an older one. */
+  const followCase = useCallback(
+    async (caseId: string) => {
+      const run = ++followRef.current;
+      for (let attempt = 0; attempt < POLL_MAX_ATTEMPTS; attempt++) {
+        let detail: PatientCase;
+        try {
+          detail = await casesApi.patientGet(caseId);
+        } catch {
+          return;
+        }
+        if (run !== followRef.current) return;
+        patch({ lastCase: detail });
+        if (detail.status !== "ANALYZING") return;
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+        if (run !== followRef.current) return;
+      }
+    },
+    [patch],
+  );
 
   /** Create the session + record consent the first time the patient actually submits something. */
   const ensureSession = useCallback(async (): Promise<{ sessionId: string; caseId: string }> => {
@@ -182,7 +219,11 @@ export function useIntakeSession(greeting: string, initialActive: ActiveIntake |
 
       const patientMsg: ChatMessage = { id: nextId++, role: "patient", content };
       const assistantMsg: ChatMessage = { id: nextId++, role: "assistant", content: "", streaming: true };
-      setState((s) => ({ ...s, messages: [...s.messages, patientMsg, assistantMsg], sending: true, awaitingFirstToken: true, error: null }));
+      // Answering instead of stopping dismisses any open stop warning: the check was for the old point.
+      setState((s) => ({
+        ...s, messages: [...s.messages, patientMsg, assistantMsg], sending: true, awaitingFirstToken: true, error: null,
+        canStopQuestions: false, stopWarning: null,
+      }));
 
       try {
         const { sessionId, caseId } = sessionRef.current;
@@ -207,12 +248,13 @@ export function useIntakeSession(greeting: string, initialActive: ActiveIntake |
               complete: r.intake_complete,
               missingFields: r.missing_fields,
               capturedFields: r.captured_fields,
+              canStopQuestions: Boolean(r.can_stop_questions) && !r.intake_complete,
               messages: s.messages.map((m) => (m.id === assistantMsg.id ? { ...m, content: r.reply, streaming: false } : m)),
             }));
             if (r.intake_complete) {
               // The chat may have closed while an attachment gate is still pending - the case
               // detail (fetched here) reflects whether pre-screening actually fired.
-              void casesApi.patientGet(caseId).then((detail) => patch({ lastCase: detail })).catch(() => undefined);
+              void followCase(caseId);
             }
           } else if (ev.type === "error") {
             throw new ApiError(ev.status, ev.detail);
@@ -232,24 +274,65 @@ export function useIntakeSession(greeting: string, initialActive: ActiveIntake |
         }));
       }
     },
-    [patch, state.complete, state.sending],
+    [followCase, state.complete, state.sending],
   );
+
+  /** Stop the focused history. First call: the AI checks the history; when it is enough intake closes,
+   * otherwise `stopWarning` is set and the patient picks. `confirm` = go on after the warning. */
+  const stopQuestions = useCallback(
+    async (confirm: boolean) => {
+      if (!sessionRef.current || state.stoppingQuestions || state.sending || state.complete) return;
+      patch({ stoppingQuestions: true, error: null });
+      try {
+        const { sessionId, caseId } = sessionRef.current;
+        const r = await intakeApi.stopQuestions(sessionId, confirm);
+        if (r.outcome === "warning" || !r.message) {
+          patch({ stoppingQuestions: false, stopWarning: r });
+          return;
+        }
+        const closing = r.message;
+        setState((s) => ({
+          ...s,
+          stoppingQuestions: false,
+          stopWarning: null,
+          canStopQuestions: false,
+          complete: true,
+          missingFields: closing.missing_fields,
+          capturedFields: closing.captured_fields,
+          messages: [...s.messages, { id: nextId++, role: "assistant", content: closing.reply }],
+        }));
+        void followCase(caseId);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) return redirectToSignIn();
+        const detail = err instanceof ApiError ? err.message : "Could not stop the questions. Please try again.";
+        // A 409 means the moment passed (e.g. intake already closed): hide the option.
+        patch({ stoppingQuestions: false, stopWarning: null, error: detail, ...(err instanceof ApiError && err.status === 409 ? { canStopQuestions: false } : {}) });
+      }
+    },
+    [followCase, patch, state.complete, state.sending, state.stoppingQuestions],
+  );
+
+  const keepAnswering = useCallback(() => patch({ stopWarning: null }), [patch]);
 
   /** Upload from wherever the patient is - the chat composer today. Records the file on the
    * case and drops a note in the transcript so there is visible feedback in the conversation. */
-  const uploadDocument = useCallback(
-    async (file: File, kind: string) => {
+  const uploadDocuments = useCallback(
+    async (items: { file: File; kind: string }[]) => {
+      if (!items.length) return [];
       patch({ uploading: true, error: null });
       try {
         const { caseId } = await ensureSession();
-        const saved = await casesApi.upload(caseId, file, kind, "patient");
-        const label = ATTACHMENT_KINDS.find((k) => k.id === kind)?.label ?? kind;
+        // One request for the lot: the server fires pre-screening once, after the last file.
+        const saved = await casesApi.uploadMany(caseId, items, "patient");
+        const content = saved
+          .map((a) => `Attached ${ATTACHMENT_KINDS.find((k) => k.id === a.kind)?.label ?? a.kind}: ${a.filename}`)
+          .join("\n");
         setState((s) => ({
           ...s,
           uploading: false,
-          attachments: [saved, ...s.attachments],
+          attachments: [...saved.slice().reverse(), ...s.attachments],
           messages: s.identityComplete
-            ? [...s.messages, { id: nextId++, role: "patient", content: `Attached ${label}: ${saved.filename}` }]
+            ? [...s.messages, { id: nextId++, role: "patient", content }]
             : s.messages,
         }));
         return saved;
@@ -299,10 +382,12 @@ export function useIntakeSession(greeting: string, initialActive: ActiveIntake |
     if (!ref) return null;
     const detail = await casesApi.patientGet(ref.caseId);
     patch({ lastCase: detail });
+    // A document upload/skip after the chat closed can be what starts pre-screening.
+    if (detail.status === "ANALYZING") void followCase(ref.caseId);
     return detail;
-  }, [patch]);
+  }, [followCase, patch]);
 
   const clearError = useCallback(() => patch({ error: null }), [patch]);
 
-  return { state, startVisit, submitIdentity, send, retry, ensureSession, refreshCase, clearError, uploadDocument, skipDocument };
+  return { state, startVisit, submitIdentity, send, retry, ensureSession, refreshCase, clearError, uploadDocuments, skipDocument, stopQuestions, keepAnswering };
 }

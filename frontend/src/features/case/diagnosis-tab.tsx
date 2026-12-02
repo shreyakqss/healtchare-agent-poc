@@ -5,6 +5,7 @@ import { ApiError, casesApi, type AIDiagnosisSections, type CaseDetail, type Dia
 import { Alert, Badge, Button, Card, CardBody, CardHeader, EmptyState, Icons, Input, useToast, type Tone } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import { AssistantPanel } from "@/features/case/assistant-tab";
+import { IntakeHistoryCard } from "@/features/case/intake-history-card";
 
 const LIKELIHOOD_TONE: Record<DiagnosisSuggestion["likelihood"], Tone> = { high: "danger", medium: "warning", low: "neutral" };
 
@@ -100,6 +101,7 @@ export function DiagnosisTab({ detail, doctorContext, onChanged, onRegenerated, 
         {locked ? (
           <Alert tone="info">This visit is closed, so its AI diagnosis is final and kept as it was when the report was signed. You can still ask the assistant about it.</Alert>
         ) : null}
+        <IntakeHistoryCard summary={detail.intake_completion} />
         {sections && reportOpen ? (
           <div className="flex flex-col gap-3 rounded-lg border border-brand-ring bg-brand-soft/40 p-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 text-sm">

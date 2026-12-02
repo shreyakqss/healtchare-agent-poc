@@ -29,6 +29,7 @@ from app.services import (
     emergency_service,
     file_read_service,
     hospital_config,
+    intake_completion,
     lifecycle,
     report_service,
     slot_hold_service,
@@ -341,6 +342,12 @@ async def write_summary(step_input: StepInput) -> StepOutput:
             label = f"Required intake field not collected: {field.replace('_', ' ')}"
             if label not in missing:
                 missing.append(label)
+        completion = intake_completion.latest(db, case_id)
+        if completion is not None and completion.sections.get("ended_by") == "patient_stopped":
+            missing.insert(0, f"Patient stopped the intake questions after {completion.sections['questions_asked']} "
+                              "(see the AI Diagnosis tab)")
+            missing.extend(f"Not asked at intake: {topic}" for topic in completion.missing_information
+                           if f"Not asked at intake: {topic}" not in missing)
         sections["missing_information"] = missing
         sections["attachments"] = {"documents": [{k: v for k, v in d.items() if k != "excerpt"} for d in records.get("documents", [])],
                                    "images": records.get("images", [])}

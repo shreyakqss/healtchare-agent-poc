@@ -17,7 +17,7 @@ from app.agents import AgentUnavailable
 from app.api.deps import get_db
 from app.api.v1 import serializers
 from app.core.config import settings
-from app.core.errors import Conflict, Forbidden, NotFound, ServiceUnavailable
+from app.core.errors import Conflict, Forbidden, NotFound, ServiceUnavailable, Unprocessable
 from app.domain.lifecycle import CaseStatus
 from app.models import MedicalAttachment
 from app.schemas.requests import (
@@ -64,6 +64,7 @@ from app.services import (
     past_patients,
     prescreen_trigger,
     referral_service,
+    report_pdf,
     report_service,
     workflow_jobs,
 )
@@ -159,6 +160,33 @@ def get_case(case_id: uuid.UUID, principal: ClinicianPrincipal, db: Session = De
     return serializers.case_detail(db, case)
 
 
+@router.get("/{case_id}/report.pdf")
+def download_report_pdf(
+    case_id: uuid.UUID,
+    principal: ClinicianPrincipal,
+    copy: Literal["full", "patient"] = Query("full"),
+    db: Session = Depends(get_db),
+):
+    """The released consultation record as a PDF: `full` (OPD record) or `patient` (the
+    prescription & advice sheet the patient gets). 409 until the visit summary is released."""
+    case = case_for_principal(db, case_id, principal, allow_patient=False)
+    return _pdf_response(report_pdf.render(db, case, copy))
+
+
+@router.get("/{case_id}/patient-report.pdf")
+def download_patient_report_pdf(case_id: uuid.UUID, principal: PatientPrincipal, db: Session = Depends(get_db)):
+    """The patient's own prescription & advice sheet. Only ever the patient copy."""
+    case = case_for_principal(db, case_id, principal, allow_clinician=False)
+    return _pdf_response(report_pdf.render(db, case, "patient"))
+
+
+def _pdf_response(pdf: report_pdf.ReportPDF) -> Response:
+    return Response(
+        content=pdf.content, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{pdf.filename}"', "Cache-Control": "no-store"},
+    )
+
+
 @router.post("/{case_id}/attachments", response_model=AttachmentResponse, status_code=201)
 async def upload_attachment(
     case_id: uuid.UUID,
@@ -176,6 +204,27 @@ async def upload_attachment(
     row = await attachment_service.upload(db, case, file.filename or "upload", content, kind, uploaded_by)
     prescreen_trigger.fire_if_ready(db, case.id)
     return serializers.attachment_out(row)
+
+
+@router.post("/{case_id}/attachments/batch", response_model=list[AttachmentResponse], status_code=201)
+async def upload_attachments(
+    case_id: uuid.UUID,
+    principal: PatientPrincipal,
+    files: list[UploadFile] = File(...),
+    kinds: list[str] = Form(...),
+    uploaded_by: Literal["patient"] = Form("patient"),
+    db: Session = Depends(get_db),
+):
+    """Several files, each with its own kind (`kinds[i]` labels `files[i]`). Stored like single
+    uploads; pre-screening is considered once, after the whole batch is in."""
+    case = case_for_principal(db, case_id, principal, allow_clinician=False)
+    if len(files) != len(kinds):
+        raise Unprocessable("Every file needs a document type.")
+    limit = settings.MAX_UPLOAD_MB * 1024 * 1024 + 1
+    items = [(f.filename or "upload", await f.read(limit), kind) for f, kind in zip(files, kinds, strict=True)]
+    rows = await attachment_service.upload_many(db, case, items, uploaded_by)
+    prescreen_trigger.fire_if_ready(db, case.id)
+    return [serializers.attachment_out(row) for row in rows]
 
 
 @router.post("/{case_id}/attachments/skip", response_model=AttachmentSkipResponse)

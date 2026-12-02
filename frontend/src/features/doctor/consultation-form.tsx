@@ -5,7 +5,7 @@ import {
   ApiError, casesApi, hospitalApi,
   type CaseDetail, type ConsultationNote, type HospitalIdentity, type ReportEdit, type ReportSection,
 } from "@/lib/api";
-import { Alert, Badge, Button, Card, CardBody, CardHeader, Field, Icons, Textarea, useToast } from "@/components/ui";
+import { Alert, Badge, Button, Card, CardBody, CardHeader, Field, Icons, LinkButton, Textarea, useToast } from "@/components/ui";
 import { cn, formatDate, formatDateTime, titleCase } from "@/lib/utils";
 import { CredentialFields, useClinicianCredentials } from "@/features/doctor/credential-fields";
 import { acceptedDiagnoses } from "@/features/case/diagnosis-tab";
@@ -230,6 +230,16 @@ export function ConsultationForm({ c, me, onDone, hospital }: {
             <div className="rounded-md border border-line bg-sunken/60 px-3.5 py-3 text-sm">
               <p className="text-xs font-medium text-fg-muted">For other doctors (not shown to the patient)</p>
               <p className="mt-1 whitespace-pre-line">{saved.referral}</p>
+            </div>
+          ) : null}
+          {released ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <LinkButton href={casesApi.reportPdfUrl(c.case_id, "full")} download icon={<Icons.download size={14} />}>
+                Download consultation record (PDF)
+              </LinkButton>
+              <LinkButton href={casesApi.reportPdfUrl(c.case_id, "patient")} download icon={<Icons.download size={14} />}>
+                Download prescription (PDF)
+              </LinkButton>
             </div>
           ) : null}
           <ReportDocument c={c} doctorName={latest.doctor_name} sections={saved} hospital={hospital} full

@@ -57,6 +57,12 @@ class ProfileRequest(IdentityFormRequest):
     written to their existing hospital record."""
 
 
+class StopQuestionsRequest(BaseModel):
+    """Stop the focused history. `confirm` = go on after the AI's warning (the patient's choice)."""
+
+    confirm: bool = False
+
+
 class MessageRequest(BaseModel):
     """Step 2 of intake: one turn of the clinical conversation (reason for visit,
     symptoms, duration, history, medications, allergies)."""

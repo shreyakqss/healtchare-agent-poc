@@ -1,6 +1,6 @@
 "use client";
 
-import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { forwardRef, type AnchorHTMLAttributes, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 type Variant = "primary" | "secondary" | "ghost" | "danger" | "outline";
@@ -49,6 +49,24 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
     </button>
   );
 });
+
+/** A link that looks like a Button - for downloads and navigation, where a real `<a>` is right. */
+export function LinkButton({ variant = "secondary", size = "sm", icon, className, children, ...rest }: AnchorHTMLAttributes<HTMLAnchorElement> & {
+  variant?: Variant; size?: Size; icon?: ReactNode;
+}) {
+  return (
+    <a
+      className={cn(
+        "inline-flex items-center justify-center font-medium whitespace-nowrap select-none transition-colors duration-150 active:scale-[0.99]",
+        variants[variant], sizes[size], className,
+      )}
+      {...rest}
+    >
+      {icon}
+      {children}
+    </a>
+  );
+}
 
 export function Spinner({ className }: { className?: string }) {
   return (

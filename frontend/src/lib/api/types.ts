@@ -47,6 +47,8 @@ export interface SessionResponse {
   identity_complete: boolean;
   visit_type: VisitType;
   previous_visit: PreviousVisit | null;
+  /** The patient may stop the focused history now (backend services/intake_completion). */
+  can_stop_questions?: boolean;
 }
 
 export type VisitType = "new" | "follow_up" | "referral";
@@ -108,6 +110,30 @@ export interface MessageResponse {
   intake_complete: boolean;
   transcript: TranscriptMessage[];
   captured_fields: Record<string, string[]>;
+  can_stop_questions?: boolean;
+}
+
+/** `stopped`: intake closed, `message` is the closing turn. `warning`: the AI judged the history not yet
+ * enough (or could not check); intake is still open and the patient chooses. */
+export interface StopQuestionsResponse {
+  outcome: "stopped" | "warning";
+  assessment: "enough" | "limited" | "insufficient" | "unavailable";
+  missing_topics: string[];
+  red_flags_unscreened: boolean;
+  emergency_number: string | null;
+  message: MessageResponse | null;
+}
+
+/** `intake_completion` summary sections: how intake ended. Clinician only. */
+export type IntakeEndedBy = "interviewer_done" | "question_cap" | "patient_stopped" | "assistant_down" | "emergency" | "fields_complete";
+export interface IntakeCompletion {
+  ended_by: IntakeEndedBy; label: string;
+  questions_asked: number; focused_questions: number; max_focused_questions: number; stop_offer_after: number;
+  assessment: {
+    verdict: "enough" | "limited" | "insufficient" | "unavailable"; mode: "llm" | "unavailable";
+    missing_for_doctor: string[]; missing_for_patient: string[]; red_flags_unscreened: boolean; rationale: string;
+  } | null;
+  warned: boolean; bypassed: boolean;
 }
 
 export type TurnEvent =
@@ -186,8 +212,8 @@ export interface PatientRouting {
 /** Days (mon, tue, ...) sharing the same hours, e.g. times [["10:00", "13:00"], ["16:00", "19:00"]]. */
 export interface WeeklyHours { days: string[]; times: [string, string][] }
 export interface Summary {
-  id: string; kind: "prescreening" | "final_visit" | "ai_diagnosis" | "report_draft" | "file_reads"; sections: Record<string, unknown>;
-  evidence: unknown[]; missing_information: string[]; generated_by: "llm" | "fallback" | "doctor"; created_at: string;
+  id: string; kind: "prescreening" | "final_visit" | "ai_diagnosis" | "report_draft" | "file_reads" | "intake_completion"; sections: Record<string, unknown>;
+  evidence: unknown[]; missing_information: string[]; generated_by: "llm" | "fallback" | "doctor" | "code"; created_at: string;
 }
 export interface Review { id: string; decision: ReviewDecision; reviewer_id: string; reviewer_role: string; edits: Record<string, string>; comment: string | null; created_at: string }
 export interface ConsultationNote {
@@ -318,7 +344,7 @@ export interface CaseDetail {
   facts: Fact[]; allergies_medications: Entry[]; attachments: Attachment[]; missing_fields: string[];
   required_attachment_kinds: string[]; pending_attachment_kinds: string[];
   triage: Triage | null; routing: Routing | null; discrepancies: Discrepancy[]; prescreening_summary: Summary | null; review: Review | null;
-  ai_diagnosis?: Summary | null; file_reads?: Summary | null; report_draft?: Summary | null; assistant_messages?: AssistantMessage[];
+  ai_diagnosis?: Summary | null; file_reads?: Summary | null; intake_completion?: Summary | null; report_draft?: Summary | null; assistant_messages?: AssistantMessage[];
   visit_type?: VisitType; previous_visit?: PreviousVisit | null;
   /** A referred visit: the referral that opened it. */
   referral?: Referral | null;
