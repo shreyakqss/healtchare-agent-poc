@@ -61,6 +61,7 @@ from app.services import (
     case_repo,
     doctor_assistant_service,
     hospital_config,
+    intake_completion,
     letterhead,
     referral_service,
     slot_hold_service,
@@ -84,7 +85,16 @@ def session_out(db: Session, session: IntakeSession, case: PatientCase) -> Sessi
         identity_complete=_identity_done(db, case),
         visit_type=case.visit_type,
         previous_visit=previous_visit_out(visit_history.previous_visit(db, case)),
+        can_stop_questions=intake_completion.stop_available(db, session, case),
     )
+
+
+def _intake_completion(db: Session, case: PatientCase) -> ClinicalSummary | None:
+    """A referred visit has no intake of its own: it is the referring visit's."""
+    if (row := intake_completion.latest(db, case.id)) is not None:
+        return row
+    referral = referral_service.incoming(db, case.id)
+    return intake_completion.latest(db, referral.source_case_id) if referral else None
 
 
 def _identity_done(db: Session, case: PatientCase) -> bool:
@@ -115,7 +125,9 @@ def active_intake_out(db: Session, session: IntakeSession, case: PatientCase) ->
     base = session_out(db, session, case)
     return ActiveIntakeResponse(
         **{**base.model_dump(), "identity_complete": identity_complete},
-        intake_complete=bool(completed_turn and completed_turn.payload.get("intake_complete")),
+        # Every close since intake_completion existed leaves a record (a patient stop has no turn event).
+        intake_complete=intake_completion.latest(db, case.id) is not None
+        or bool(completed_turn and completed_turn.payload.get("intake_complete")),
         transcript=[
             TranscriptMessage(role=message.role, content=message.content, turn_index=message.turn_index)
             for message in messages
@@ -297,6 +309,7 @@ def case_detail(db: Session, case: PatientCase) -> CaseDetailResponse:
         prescreening_summary=summary_out(case_repo.summary(db, case.id, "prescreening")),
         ai_diagnosis=summary_out(case_repo.summary(db, case.id, "ai_diagnosis")),
         file_reads=summary_out(case_repo.summary(db, case.id, "file_reads")),
+        intake_completion=summary_out(_intake_completion(db, case)),
         report_draft=summary_out(case_repo.summary(db, case.id, "report_draft")),
         assistant_messages=[AssistantMessageResponse(role=m.role, content=m.content, author_id=m.author_id, created_at=m.created_at)
                             for m in doctor_assistant_service.history(db, case.id)],

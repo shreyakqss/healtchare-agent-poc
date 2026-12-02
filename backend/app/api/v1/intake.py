@@ -23,6 +23,7 @@ from app.schemas.requests import (
     MessageRequest,
     ProfileRequest,
     StartSessionRequest,
+    StopQuestionsRequest,
 )
 from app.schemas.responses import (
     ActiveIntakeResponse,
@@ -31,6 +32,7 @@ from app.schemas.responses import (
     MessageResponse,
     PreviousVisitResponse,
     SessionResponse,
+    StopQuestionsResponse,
     TurnEvent,
 )
 from app.security import CurrentPrincipal, case_for_principal, rate_limits, require_roles
@@ -186,6 +188,24 @@ async def post_message(
                 prescreen_trigger.fire_if_ready(db, case.id)
             return event.response
     raise RuntimeError("The intake turn produced no reply.")
+
+
+@router.post("/{session_id}/stop-questions", response_model=StopQuestionsResponse)
+async def stop_questions(
+    session_id: uuid.UUID,
+    payload: StopQuestionsRequest,
+    principal: PatientPrincipal,
+    db: Session = Depends(get_db),
+):
+    """The patient stops the focused history. Closes intake when the AI judges the history enough
+    or the patient confirms after its warning; otherwise returns the warning with intake still open."""
+    rate_limits.enforce("intake.message", principal.user_id)
+    session, case = case_repo.session_or_404(db, session_id)
+    case_for_principal(db, case.id, principal, allow_clinician=False)
+    result = await intake_service.stop_questions(db, session, case, payload.confirm)
+    if result.outcome == "stopped":
+        prescreen_trigger.fire_if_ready(db, case.id)
+    return result
 
 
 @router.post("/{session_id}/messages/stream", response_class=EventSourceResponse)

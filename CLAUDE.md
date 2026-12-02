@@ -99,6 +99,9 @@ tokens must never be exposed to browser code or storage.
   follow-up (stored together in `follow_up_instructions`, follow-up last as `Follow-up: ...`) and referral. The
   writer charts in terse clinical lines and never comments on missing data. The released record carries the
   doctor's signed advice verbatim; the visit reporter's narrative fields are not shown to the doctor or patient.
+  The released record downloads as a PDF (`services/report_pdf`, built only from the last signed note, 409 before
+  `COMPLETED`): the patient gets only the prescription & advice copy (`/patient-report.pdf`); clinicians also get
+  the full OPD record (`/report.pdf?copy=full`). "Notes for other doctors" is never printed.
 - Patients register once. The first visit's identity form creates the OpenEMR record; a later visit reuses that
   MRN (`intake_service.start_session` falls back to `last_linked_hms_patient_id`) and fills the identity step
   from it on consent (`identity_from_profile`), so the form is shown only when no complete record exists. The
@@ -163,8 +166,14 @@ Every status write goes through `services/lifecycle.transition()`; every state c
 - Reasoning models reject `temperature`; older chat models reject `reasoning_effort`. `LLM_SUPPORTS_EFFORT`
   picks which one `build_model()` sends.
 - Intake has two phases: the clinic's required fields (`question_planner`), then a focused history
-  (`clinical_interviewer`, `asks_field="clinical_detail"`, at most `MAX_FOCUSED_QUESTIONS`) that ends when the
-  interviewer says the doctor has enough, or closes intake if the model is down. Denied symptoms are `negative`
+  (`clinical_interviewer`, `asks_field="clinical_detail"`, at most `INTAKE_MAX_FOCUSED_QUESTIONS`) that ends when the
+  interviewer says the doctor has enough, or closes intake if the model is down. Once `INTAKE_STOP_OFFER_AFTER`
+  questions (both phases) are asked, the patient may stop the focused history (`POST .../stop-questions`): the AI
+  checks the history (`assess_sufficiency`, 25s cap, down = "unavailable", never a guess), closes when it is enough,
+  otherwise warns and the patient may confirm - a warning never blocks. Every close writes
+  `ClinicalSummary(kind="intake_completion")` (`services/intake_completion`): how intake ended, counts, the check,
+  warned/bypassed. Clinician-only (AI Diagnosis tab, `case_context`, briefing missing-information); never triage,
+  routing or the patient projection - the patient sees only the plain-language topics in the warning. Denied symptoms are `negative`
   facts (pertinent negatives) - never matched by routing or triage.
 - The intake loop closes a field the patient denied with a sentinel row (`app/domain/intake_fields.py`). Never
   write `NONE_REPORTED` for an answer that was not a denial. When intake ends with fields open (question cap, or

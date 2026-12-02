@@ -29,6 +29,9 @@ app/
                          hospital_config     YAML per clinic, active pointer, validation
                          triage_rules        YAML rules -> triage_rules table
                          attachments         file storage + text extraction
+                         attachment_service  upload / batch upload (checked whole, prescreen once)
+                         report_pdf          released visit -> PDF: patient copy / full OPD record
+                         intake_completion   how intake ended + when the patient may stop the questions
                          audit, lifecycle    the only writers of AuditEvent / session.status
                          hms/                what CareFlow sends the HMS and how it degrades:
                            clinic (the facility = the clinic's identity), documents (push with

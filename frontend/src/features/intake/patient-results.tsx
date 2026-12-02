@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { casesApi, type EmergencyAdvice, type PatientCase } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { Button } from "@/components/ui/button";
+import { Button, LinkButton } from "@/components/ui/button";
 import { Icons } from "@/components/ui/icons";
 import { AppointmentSlotPicker } from "@/features/intake/appointment-slot-picker";
 
@@ -30,6 +30,15 @@ export function PatientResults({ detail, onUpdated, onRefresh, refreshing }: {
     return (
       <Panel icon={<Icons.info size={18} />} title="Please contact the clinic">
         <p>The care team could not proceed with this request online. Please call the clinic so they can help you directly.</p>
+      </Panel>
+    );
+  }
+  // Pre-screening is still matching the department and doctors: the hook keeps fetching, so the
+  // picker below replaces this on its own.
+  if (!approved && !detail.routing && detail.status === "ANALYZING") {
+    return (
+      <Panel icon={<Icons.clock size={18} />} title="Finding the right doctor for you" tone="pending" action={refreshAction}>
+        <p role="status">Your answers are saved. We&rsquo;re matching you with a department and doctor; their available times will appear here in a moment.</p>
       </Panel>
     );
   }
@@ -87,7 +96,12 @@ export function PatientResults({ detail, onUpdated, onRefresh, refreshing }: {
             <img src={casesApi.letterheadUrl(detail.case_id)} alt="Clinic letterhead" className="-mx-5 -mt-5 mb-1 block w-[calc(100%+2.5rem)] max-w-none border-b border-line bg-white object-contain" />
           ) : null}
           {/* The record the doctor signed, section by section - no AI summary in front of it. */}
-          <p className="text-center text-xs font-semibold uppercase tracking-widest text-fg-muted">Prescription &amp; advice</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold uppercase tracking-widest text-fg-muted">Prescription &amp; advice</p>
+            <LinkButton href={casesApi.patientReportPdfUrl(detail.case_id)} download icon={<Icons.download size={14} />}>
+              Download PDF
+            </LinkButton>
+          </div>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-md border border-line px-3 py-2.5 text-xs">
             <Item label="Doctor" value={doctor ?? "–"} />
             <Item label="Department" value={department ?? "–"} />

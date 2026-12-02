@@ -3,7 +3,7 @@ import type {
   AdminDoctor, AdminDoctors, ChangeHoursRequest, DoctorDetails, UpdateDoctorRequest, DoctorPreview, HoursChangePreview, DoctorRemoval, DoctorRemovalCheck, NewDoctorRequest, AppointmentRequestResult, AssistantReply, Attachment, AttachmentSkipResponse, AuditEvent, CaseDetail,
   CaseListItem, ConsultationNote, ConsultationNoteRequest, FinalizeRequest, ReferralRequest, HMSPractitioner, HMSStatus, HospitalConfig,
   HospitalSummary, IdentityFormRequest, IntakeConfig, LinkedPatientRecord, MessageResponse, PastPatientItem, PatientCase, PatientVisitItem, PreviousVisit, VisitType,
-  ProposedDiagnosis, ReportEditProposal, ReportSection, Review, ReviewRequest, Roster, SessionResponse, Slot, Summary, TurnEvent,
+  ProposedDiagnosis, ReportEditProposal, ReportSection, Review, ReviewRequest, Roster, SessionResponse, Slot, StopQuestionsResponse, Summary, TurnEvent,
 } from "@/lib/api/types";
 
 export { ApiError } from "@/lib/api/client";
@@ -21,6 +21,9 @@ export const intakeApi = {
   submitIdentity: (sessionId: string, payload: IdentityFormRequest) =>
     http.post<SessionResponse>(`/intake-sessions/${sessionId}/identity`, payload),
   send: (sessionId: string, content: string) => http.post<MessageResponse>(`/intake-sessions/${sessionId}/messages`, { content }),
+  /** Stop the focused history; `confirm` = go on after the AI's warning. */
+  stopQuestions: (sessionId: string, confirm: boolean) =>
+    http.post<StopQuestionsResponse>(`/intake-sessions/${sessionId}/stop-questions`, { confirm }),
   async *stream(sessionId: string, content: string, signal?: AbortSignal): AsyncGenerator<TurnEvent> {
     const csrf = readCookie("careflow_csrf");
     const res = await fetch(`${API_ROOT}/intake-sessions/${sessionId}/messages/stream`, {
@@ -49,8 +52,22 @@ export const casesApi = {
     form.append("uploaded_by", uploadedBy);
     return http.form<Attachment>(`/cases/${caseId}/attachments`, form);
   },
+  /** Several files, each with its own kind. Pre-screening is considered once, after all of them. */
+  uploadMany: (caseId: string, items: { file: File; kind: string }[], uploadedBy = "patient") => {
+    const form = new FormData();
+    for (const { file, kind } of items) {
+      form.append("files", file);
+      form.append("kinds", kind);
+    }
+    form.append("uploaded_by", uploadedBy);
+    return http.form<Attachment[]>(`/cases/${caseId}/attachments/batch`, form);
+  },
   fileUrl: (caseId: string, attachmentId: string) => `${API_ROOT}/cases/${caseId}/attachments/${attachmentId}/file`,
   letterheadUrl: (caseId: string) => `${API_ROOT}/cases/${caseId}/letterhead`,
+  /** Released visits only. Clinician: the full OPD record or the patient copy. */
+  reportPdfUrl: (caseId: string, copy: "full" | "patient") => `${API_ROOT}/cases/${caseId}/report.pdf?copy=${copy}`,
+  /** Released visits only. The patient's own prescription & advice sheet. */
+  patientReportPdfUrl: (caseId: string) => `${API_ROOT}/cases/${caseId}/patient-report.pdf`,
   skipAttachment: (caseId: string, kind: string, reason?: string) =>
     http.post<AttachmentSkipResponse>(`/cases/${caseId}/attachments/skip`, { kind, reason }),
   prescreen: (caseId: string) => http.post<CaseDetail>(`/cases/${caseId}/prescreen`),

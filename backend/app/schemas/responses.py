@@ -77,6 +77,7 @@ class SessionResponse(BaseModel):
     identity_complete: bool = False
     visit_type: str = "new"
     previous_visit: PreviousVisitResponse | None = None
+    can_stop_questions: bool = False
 
 
 class TranscriptMessage(BaseModel):
@@ -95,6 +96,21 @@ class MessageResponse(BaseModel):
     intake_complete: bool
     transcript: list[TranscriptMessage]
     captured_fields: dict[str, list[str]] = Field(default_factory=dict)
+    # The patient may stop the focused history now (services/intake_completion.stop_available).
+    can_stop_questions: bool = False
+
+
+class StopQuestionsResponse(BaseModel):
+    """`stopped`: intake closed (`message` is the closing turn). `warning`: the AI judged the history
+    not yet enough (or could not check) - intake is still open and the patient may confirm or go on.
+    Carries only the plain-language topics; the doctor's list stays clinician-side."""
+
+    outcome: Literal["stopped", "warning"]
+    assessment: Literal["enough", "limited", "insufficient", "unavailable"]
+    missing_topics: list[str] = Field(default_factory=list)
+    red_flags_unscreened: bool = False
+    emergency_number: str | None = None
+    message: MessageResponse | None = None
 
 
 class AttachmentSkipResponse(BaseModel):
@@ -467,6 +483,8 @@ class CaseDetailResponse(BaseModel):
     ai_diagnosis: SummaryResponse | None = None
     # AI reads of uploaded images / scanned PDFs (clinician only; never on the patient projection).
     file_reads: SummaryResponse | None = None
+    # How intake ended and, for a patient stop, the AI's sufficiency check (clinician only).
+    intake_completion: SummaryResponse | None = None
     # AI first draft of the consultation report; the doctor's form starts from it.
     report_draft: SummaryResponse | None = None
     assistant_messages: list[AssistantMessageResponse] = Field(default_factory=list)

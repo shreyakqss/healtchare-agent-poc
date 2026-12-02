@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 ACTOR_ATTACHMENTS = "system:attachments"
 ACTOR_HMS_SYNC = "system:hms_sync"
+MAX_BATCH_FILES = 10
 
 
 def _assert_patient_upload_allowed(db: Session, case: PatientCase) -> None:
@@ -91,6 +92,23 @@ async def upload(db: Session, case: PatientCase, filename: str, content: bytes, 
     db.commit()
     db.refresh(row)
     return row
+
+
+async def upload_many(
+    db: Session, case: PatientCase, items: list[tuple[str, bytes, str]], uploaded_by: str,
+) -> list[MedicalAttachment]:
+    """Several (filename, content, kind) uploads in one request. Every file is checked first,
+    so one bad file refuses the batch before anything is stored; each is then handled exactly
+    like a single `upload`. The caller fires pre-screening once, after the last file, so a
+    batch that resolves the last required document is read whole."""
+    _assert_patient_upload_allowed(db, case)
+    if not items:
+        raise Unprocessable("Choose at least one file.")
+    if len(items) > MAX_BATCH_FILES:
+        raise Unprocessable(f"Attach at most {MAX_BATCH_FILES} files at a time.")
+    for filename, content, kind in items:
+        storage.check(filename, len(content), kind)
+    return [await upload(db, case, filename, content, kind, uploaded_by) for filename, content, kind in items]
 
 
 async def _prescription_medicines(text: str | None, content: bytes, mime_type: str) -> tuple[list[str], str]:

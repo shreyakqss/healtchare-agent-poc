@@ -26,6 +26,7 @@ opentelemetry-exporter-otlp-proto-http==1.44.0
 # Config, documents
 PyYAML==6.0.3
 pypdf==6.16.2
+fpdf2==2.9.0
 
 # OIDC token verification
 PyJWT[crypto]==2.13.0

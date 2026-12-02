@@ -51,6 +51,7 @@ from app.models import (
     ApplicationUser,
     AuditEvent,
     CaseOwner,
+    ClinicalSummary,
     IntakeMessage,
     IntakeSession,
     PatientCase,
@@ -58,13 +59,14 @@ from app.models import (
 )
 from app.models.facts import SOURCE_HMS
 from app.schemas.requests import IdentityFormRequest
-from app.schemas.responses import MessageResponse, TranscriptMessage, TurnEvent
+from app.schemas.responses import MessageResponse, StopQuestionsResponse, TranscriptMessage, TurnEvent
 from app.services import (
     assistant_tools,
     audit,
     case_repo,
     emergency_service,
     hospital_config,
+    intake_completion,
     lifecycle,
     triage_rules,
     visit_history,
@@ -73,14 +75,18 @@ from app.services import (
 logger = logging.getLogger(__name__)
 
 MAX_ASSISTANT_QUESTIONS = 18
-# The focused history after the required fields (clinical_interviewer): enough for a doctor's
-# differential without turning intake into an interrogation.
-MAX_FOCUSED_QUESTIONS = 6
+# The focused history after the required fields (clinical_interviewer) is capped by
+# settings.INTAKE_MAX_FOCUSED_QUESTIONS: enough for a doctor's differential without turning intake
+# into an interrogation. The patient may stop it earlier (stop_questions, services/intake_completion).
 MAX_FACT_CHARS = 220
 
 CLOSING = (
     "Thank you - that is everything I need. I am passing your answers to the care team now, "
     "and a clinician will review them before anything else happens."
+)
+CLOSING_STOPPED = (
+    "Thank you, I have stopped the questions here and passed your answers to the care team. "
+    "Your doctor will ask anything else they need at your visit."
 )
 CLOSING_WITH_GAPS = (
     "Thank you - I will pass on what you have told me. Anything still missing will be picked up "
@@ -633,21 +639,24 @@ async def _process_turn(db: Session, session: IntakeSession, case: PatientCase, 
     focused_asked = sum(1 for m in assistant_turns if m.asks_field == intake_fields.FOCUSED_FIELD)
     # Required fields first; then the focused history, until the interviewer says the doctor
     # has enough or the cap is reached.
-    focused_open = not outstanding and focused_asked < MAX_FOCUSED_QUESTIONS and asked_so_far < MAX_ASSISTANT_QUESTIONS
+    max_focused = settings.INTAKE_MAX_FOCUSED_QUESTIONS
+    focused_open = not outstanding and focused_asked < max_focused and asked_so_far < MAX_ASSISTANT_QUESTIONS
     asks_field: str | None = None
+    ended_by: intake_completion.EndedBy | None = None  # what closed intake, when this turn does
     planner_mode = "code"
     reply_streamed = False
 
     if emergency is not None:
-        reply, complete, planner_mode = emergency_stop(), True, "emergency"
+        reply, complete, planner_mode, ended_by = emergency_stop(), True, "emergency", "emergency"
     elif extraction is None and _failed_streak(db, session) + 1 >= MAX_FAILED_TURNS:
-        reply, complete, planner_mode = CLOSING_ASSISTANT_DOWN, True, "fallback"
+        reply, complete, planner_mode, ended_by = CLOSING_ASSISTANT_DOWN, True, "fallback", "assistant_down"
     elif extraction is None:
         reply, complete, planner_mode = UNDERSTANDING_UNAVAILABLE, False, "fallback"
         yield TurnEvent(type="token", text=reply)
         reply_streamed = True
     elif question:
         complete = (not outstanding and not focused_open) or asked_so_far >= MAX_ASSISTANT_QUESTIONS
+        ended_by = "question_cap" if complete else None
         asks_field = None if complete else (outstanding[0] if outstanding else intake_fields.FOCUSED_FIELD)
         reply, planner_mode = await _answer_patient_question(
             db, session, case, extraction, asks_field, outstanding, complete
@@ -663,7 +672,7 @@ async def _process_turn(db: Session, session: IntakeSession, case: PatientCase, 
         if not outstanding and not force_medication and focused_open:
             try:
                 nxt = await clinical_interviewer.next_question(
-                    case_repo.transcript(db, session.id), _on_file(db, case.id), focused_asked, MAX_FOCUSED_QUESTIONS,
+                    case_repo.transcript(db, session.id), _on_file(db, case.id), focused_asked, max_focused,
                     visit_history.context_text(prev) if (prev := visit_history.previous_visit(db, case)) else None,
                 )
             except AgentUnavailable as exc:
@@ -676,10 +685,12 @@ async def _process_turn(db: Session, session: IntakeSession, case: PatientCase, 
                 reply_streamed = True
             else:
                 reply, complete = CLOSING, True
+                ended_by = "assistant_down" if nxt is None else "interviewer_done"
         elif not outstanding and not force_medication:
-            reply, complete = CLOSING, True
+            # The focused history already used its cap (or the chat its backstop).
+            reply, complete, ended_by = CLOSING, True, "question_cap"
         elif asked_so_far >= MAX_ASSISTANT_QUESTIONS:
-            reply, complete = CLOSING_WITH_GAPS, True
+            reply, complete, ended_by = CLOSING_WITH_GAPS, True, "question_cap"
         else:
             asks_field = "medication" if force_medication else outstanding[0]
             complete = False
@@ -717,6 +728,8 @@ async def _process_turn(db: Session, session: IntakeSession, case: PatientCase, 
     # still reach a clinician: the completeness gate would otherwise hold it forever.
     # `outstanding` stays as it was: the patient's checklist still shows those fields as not collected.
     unasked = _close_unasked(db, case, turn_index) if complete and emergency is None else []
+    if complete:
+        intake_completion.record(db, case, ended_by=ended_by or "fields_complete", asked=asked_so_far, focused=focused_asked)
     if complete and not reply_streamed:
         yield TurnEvent(type="token", text=reply)
     if emergency is not None:
@@ -757,5 +770,107 @@ async def _process_turn(db: Session, session: IntakeSession, case: PatientCase, 
             intake_complete=complete,
             transcript=_transcript(db, session.id),
             captured_fields=case_repo.captured_for_display(db, case.id),
+            # The reply just written counts as a question asked.
+            can_stop_questions=(
+                not complete and asks_field == intake_fields.FOCUSED_FIELD
+                and asked_so_far + 1 >= settings.INTAKE_STOP_OFFER_AFTER
+            ),
         ),
+    )
+
+
+MAX_PATIENT_TOPICS = 3
+MAX_DOCTOR_TOPICS = 6
+
+
+async def stop_questions(db: Session, session: IntakeSession, case: PatientCase, confirm: bool) -> StopQuestionsResponse:
+    """The patient asks to stop the focused history. The AI first checks whether what was gathered is
+    enough for the doctor: if so (or once the patient confirms after a warning) intake closes like any
+    other close and pre-screening can start; otherwise the warning is returned and intake stays open.
+    The patient can always go on - the warning never blocks. Never touches triage or routing."""
+    _guard_open(db, session, case)
+    if not intake_completion.stop_available(db, session, case):
+        raise Conflict("The questions cannot be stopped right now.")
+    turn_index = case_repo.next_turn_index(db, session.id)
+    assessment = _cached_stop_check(db, case.id, turn_index)
+    if assessment is None:
+        with case_trace("intake.stop_check", case.id):
+            assessment = await _check_history(db, session, case)
+        db.add(ClinicalSummary(case_id=case.id, kind=intake_completion.CHECK_KIND,
+                               sections={**assessment, "turn_index": turn_index}, generated_by=assessment["mode"]))
+        audit.record(db, case.id, "system:intake", "intake.stop_assessed", {
+            "turn_index": turn_index, "verdict": assessment["verdict"], "mode": assessment["mode"],
+            "missing_count": len(assessment["missing_for_doctor"]), "red_flags_unscreened": assessment["red_flags_unscreened"],
+        })
+        db.commit()
+
+    warn = assessment["verdict"] != "enough"
+    if warn and not confirm:
+        return _stop_response("warning", assessment)
+
+    asked, focused = intake_completion.question_counts(db, session.id)
+    db.add(IntakeMessage(session_id=session.id, role="assistant", content=CLOSING_STOPPED, turn_index=turn_index, asks_field=None))
+    intake_completion.record(db, case, ended_by="patient_stopped", asked=asked, focused=focused,
+                             assessment=assessment, warned=warn, bypassed=warn and confirm)
+    audit.record(db, case.id, "patient", "intake.stopped_early", {
+        "turn_index": turn_index, "questions_asked": asked, "focused_questions": focused,
+        "verdict": assessment["verdict"], "warned": warn, "bypassed": warn and confirm,
+    })
+    db.commit()
+    return _stop_response("stopped", assessment, MessageResponse(
+        session_id=str(session.id), case_id=str(case.id), turn_index=turn_index, reply=CLOSING_STOPPED,
+        asks_field=None, missing_fields=case_repo.missing_clinical_fields(db, case.id), intake_complete=True,
+        transcript=_transcript(db, session.id), captured_fields=case_repo.captured_for_display(db, case.id),
+    ))
+
+
+def _cached_stop_check(db: Session, case_id: uuid.UUID, turn_index: int) -> dict | None:
+    """The check made for this same point in the conversation (nothing answered since), if any."""
+    row = case_repo.summary(db, case_id, intake_completion.CHECK_KIND)
+    if row is None or row.sections.get("turn_index") != turn_index:
+        return None
+    return {k: v for k, v in row.sections.items() if k != "turn_index"}
+
+
+async def _check_history(db: Session, session: IntakeSession, case: PatientCase) -> dict:
+    """The sufficiency check, inside the timeout. Model down or slow = 'unavailable', never a guess."""
+    prev = visit_history.previous_visit(db, case)
+    try:
+        result = await asyncio.wait_for(
+            clinical_interviewer.assess_sufficiency(
+                case_repo.transcript(db, session.id), _on_file(db, case.id),
+                visit_history.context_text(prev) if prev else None,
+            ),
+            settings.INTAKE_STOP_ASSESS_TIMEOUT_S,
+        )
+    except (AgentUnavailable, TimeoutError) as exc:
+        logger.warning("History sufficiency check unavailable (%s)", type(exc).__name__)
+        return dict(intake_completion.UNAVAILABLE)
+    return {
+        "verdict": result.verdict, "mode": "llm",
+        "missing_for_doctor": _topics(result.missing_for_doctor, MAX_DOCTOR_TOPICS, 160),
+        "missing_for_patient": _topics(result.missing_for_patient, MAX_PATIENT_TOPICS, 90),
+        "red_flags_unscreened": result.red_flags_unscreened,
+        "rationale": result.rationale.strip()[:400],
+    }
+
+
+def _topics(items: list[str], limit: int, max_chars: int) -> list[str]:
+    """Short, distinct, no em dashes; anything long enough to be prose rather than a topic is dropped."""
+    out: list[str] = []
+    for item in items:
+        text = " ".join(item.replace("—", ", ").split()).strip(" .")
+        if text and len(text) <= max_chars and text.lower() not in {t.lower() for t in out}:
+            out.append(text)
+    return out[:limit]
+
+
+def _stop_response(outcome: str, assessment: dict, message: MessageResponse | None = None) -> StopQuestionsResponse:
+    """What the patient may see: the verdict and the plain-language topics, never the doctor's list."""
+    return StopQuestionsResponse(
+        outcome=outcome, assessment=assessment["verdict"],
+        missing_topics=assessment["missing_for_patient"],
+        red_flags_unscreened=assessment["red_flags_unscreened"],
+        emergency_number=hospital_config.emergency_number() if assessment["red_flags_unscreened"] else None,
+        message=message,
     )

@@ -14,6 +14,7 @@ import { PatientResults } from "@/features/intake/patient-results";
 import { Composer } from "@/features/intake/composer";
 import { DocumentPrompt } from "@/features/intake/document-prompt";
 import { MessageList } from "@/features/intake/message-list";
+import { StopQuestions } from "@/features/intake/stop-questions";
 import { openingFor, useIntakeSession } from "@/features/intake/use-intake-session";
 import { VisitStart } from "@/features/intake/visit-start";
 import { ProfilePanel } from "@/features/intake/profile-panel";
@@ -40,7 +41,7 @@ export function PatientPortal({
   const [profile, setProfile] = useState<LinkedPatientRecord | null>(linkedRecord ?? null);
   const [checking, setChecking] = useState(false);
   const [documentsDismissed, setDocumentsDismissed] = useState(false);
-  const { state, startVisit, submitIdentity, send, retry, refreshCase, clearError, uploadDocument, skipDocument } =
+  const { state, startVisit, submitIdentity, send, retry, refreshCase, clearError, uploadDocuments, skipDocument, stopQuestions, keepAnswering } =
     useIntakeSession(initialGreeting, initialActiveIntake, initialPastAttachments);
   // A required kind is resolved by a file or by a logged skip - same rule the backend applies.
   const uploadedKinds = new Set(state.attachments.map((a) => a.kind));
@@ -93,11 +94,23 @@ export function PatientPortal({
                       <div className="mb-3">
                         <DocumentPrompt
                           pendingKinds={pendingKinds}
-                          onUpload={(file, kind) => void uploadDocument(file, kind)}
+                          onUpload={(files, kind) => void uploadDocuments(files.map((file) => ({ file, kind })))}
                           onSkip={(kind, reason) => void skipDocument(kind, reason)}
                           onHide={() => setDocumentsDismissed(true)}
                           busy={state.uploading}
                           disabled={!initialApiOnline}
+                        />
+                      </div>
+                    ) : null}
+                    {(state.canStopQuestions || state.stopWarning) && !state.sending ? (
+                      <div className="mb-3">
+                        <StopQuestions
+                          warning={state.stopWarning}
+                          busy={state.stoppingQuestions}
+                          disabled={!initialApiOnline}
+                          onStop={() => void stopQuestions(false)}
+                          onConfirm={() => void stopQuestions(true)}
+                          onKeepAnswering={keepAnswering}
                         />
                       </div>
                     ) : null}
@@ -108,7 +121,7 @@ export function PatientPortal({
                       requireConsent={false}
                       consented
                       onConsentChange={() => undefined}
-                      onAttach={(file, kind) => void uploadDocument(file, kind)}
+                      onAttach={(items) => void uploadDocuments(items)}
                       uploading={state.uploading}
                     />
                   </div>
@@ -136,7 +149,7 @@ export function PatientPortal({
                     <div className="mt-3">
                       <DocumentPrompt
                         pendingKinds={pendingKinds}
-                        onUpload={(file, kind) => void uploadDocument(file, kind).then(() => refreshCase())}
+                        onUpload={(files, kind) => void uploadDocuments(files.map((file) => ({ file, kind }))).then(() => refreshCase())}
                         onSkip={(kind, reason) => void skipDocument(kind, reason).then(() => refreshCase())}
                         onHide={() => undefined}
                         busy={state.uploading}

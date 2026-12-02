@@ -70,6 +70,29 @@ class FocusedQuestion(BaseModel):
     topic: str = Field(default="", description="What it asks about, e.g. 'cough', 'tonsil swelling', 'dehydration'.")
 
 
+class HistorySufficiency(BaseModel):
+    """Whether the focused history so far is enough for the doctor's differential, judged when the
+    patient asks to stop the questions. Clinician-facing except `missing_for_patient`."""
+
+    verdict: Literal["enough", "limited", "insufficient"] = Field(
+        description="enough: the doctor can form a differential; limited: usable but key items are missing; "
+        "insufficient: the doctor could not form a reasonable differential yet."
+    )
+    missing_for_doctor: list[str] = Field(
+        default_factory=list,
+        description="History items still worth asking at the consultation, in clinical terms, most important first.",
+    )
+    missing_for_patient: list[str] = Field(
+        default_factory=list,
+        description="The same items in short plain language for the patient (e.g. 'how high the fever has been'). "
+        "Never name a condition, test, score or treatment.",
+    )
+    red_flags_unscreened: bool = Field(
+        description="True when warning signs relevant to this complaint have not been asked about yet."
+    )
+    rationale: str = Field(description="One or two sentences for the doctor on why this verdict.")
+
+
 class PrescreeningSummary(BaseModel):
     chief_complaint: str
     reported_symptoms: list[str] = Field(default_factory=list)

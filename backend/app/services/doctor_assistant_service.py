@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.agents import doctor_assistant
 from app.domain import scheduling
 from app.models import DoctorAssistantMessage, IntakeSession, PatientCase
-from app.services import case_repo, file_read_service, referral_service, visit_history
+from app.services import case_repo, file_read_service, intake_completion, referral_service, visit_history
 
 # The intake conversation is the patient's own account; cap it so a long chat cannot crowd out
 # the question (the newest turns are kept).
@@ -76,6 +76,10 @@ def case_context(db: Session, case_id: uuid.UUID, *, with_diagnosis: bool = True
             "Allergies/medications: "
             + "; ".join(f"{e.kind} - {e.name}" + (f" ({e.reaction_or_dose})" if e.reaction_or_dose else "") for e in entries)
         )
+    # How complete the history is: a patient who stopped the questions early leaves gaps the
+    # differential must name as missing information, not fill in.
+    if completion := intake_completion.context_text(intake_completion.latest(db, history_case.id)):
+        lines.append(completion)
     if triage:
         lines.append(f"Administrative priority: {triage.priority} ({', '.join(triage.rule_codes)})")
     if routing:
