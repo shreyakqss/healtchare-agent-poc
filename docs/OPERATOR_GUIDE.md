@@ -120,7 +120,7 @@ A doctor needs **three things**: an OpenEMR user, an OpenEMR calendar, and a Key
 ### The normal way: Admin → Doctors
 
 Log in as the CareFlow admin and open **Doctors** in the sidebar (http://localhost:3000/admin/doctors).
-**Add doctor** collects the doctor's details, login, NPI, department/specialty and weekly consulting hours,
+**Add doctor** collects the doctor's details, login, department/specialty and weekly consulting hours (the NPI is generated for you),
 shows a review of what patients will see, then creates **all three things below in one step**. If any
 step fails, nothing is kept. Each row's **Extend hours** publishes the last week of hours for more weeks.
 
@@ -166,8 +166,9 @@ The sections below are the **manual** route, kept as a fallback and as a referen
 > `us-core-provider-role` list. Set the role to a listed code (e.g. `207R00000X`) and keep the subspecialty in
 > the specialty field.
 
-The admin page in CareFlow shows only YAML doctors, not live OpenEMR ones. **OpenEMR is where doctors are
-managed.** CareFlow merges the live list in automatically at routing time.
+**Admin → Doctors** lists the live OpenEMR doctors for the admin's own clinic, with **Edit**, **Change hours**,
+**Extend hours** and **Remove/Reactivate**. A doctor set up by hand in OpenEMR (as below) appears there and in routing
+automatically. See [Administration](features/12-administration.md).
 
 ### 5.2 Office hours (the doctor's calendar)
 
@@ -216,15 +217,20 @@ Patient registers ─► consent ─► identity form ─► intake chat ─► 
         ▼
   Pre-screening (automatic)
      1. Triage:   fixed rules in the clinic YAML set priority (low / medium / high). No AI.
-     2. Routing:  department ← rule's specialty hint, else routing keywords, else General Medicine
-                  doctor     ← first live OpenEMR practitioner in that department
-     3. Slots:    the doctor's free 30-min times; the earliest free one is HELD for this case
-     4. Summary:  AI draft for the clinician
+     2. Routing:  department ← rule's specialty hint, else the AI router (checked against clinic
+                  policy), else routing keywords, else the default department
+     3. Slots:    the department's doctors' free 30-min times; the earliest free one is HELD
+     4. File reads, briefing and AI differential for the clinician
         ▼
-  Status NEEDS_REVIEW ─► doctor reviews (approve / edit / reject) ─► consult notes ─► finalize
-                                                                        │
-                                           visit summary + appointment REQUEST (chart note in OpenEMR)
+  Patient picks a doctor and time ─► BOOKED on the doctor's OpenEMR calendar ("Office Visit")
+        ▼
+  Status NEEDS_REVIEW ─► doctor signs the consultation report (= approve) ─► release
+                         (or declines the case: reject)                       │
+                                    visit summary + PDF for the patient, signed content to the chart
 ```
+
+Red-flag answers stop intake with an ambulance message and no booking. Each step is described in the
+[feature guides](README.md#features).
 
 **Patient registration:** a patient clicks *Patient* at http://localhost:3000 and registers. Keycloak
 creates a `patient-xxxxxxxx` account, with the password shown once. Enter **both a first and last name** on
@@ -236,9 +242,10 @@ doctor's CareFlow calendar.
 
 ### Appointment times and slot holds
 
-CareFlow **never books** in OpenEMR's calendar. Finalize files an *appointment request* note on the chart
-for scheduling staff. To keep two patients off the same doctor at the same time, CareFlow keeps its own
-**slot holds** (table `slot_holds`):
+Booking is **instant**: when the patient confirms a time it goes straight onto the doctor's OpenEMR calendar as an
+"Office Visit", with no staff approval. Changing the time moves it; a rejected case releases it. Post-visit
+follow-ups stay draft *requests*. To keep two patients off the same doctor at the same time, CareFlow also keeps its
+own **slot holds** (table `slot_holds`):
 
 - Each open case holds **one** time. The database refuses a second hold on the same doctor and time, even if
   two patients click at the same instant.
@@ -287,7 +294,8 @@ Bootstrap passwords for Docker: OpenEMR admin, Keycloak admin, and Langfuse.
 
 The clinic (*Santom Hospital*, timezone `Asia/Kolkata`), **departments** with their `specialty_codes` and
 routing keywords, **appointment types**, and **triage rules**. A fallback rule (empty condition) is mandatory.
-Edit it in the CareFlow admin page or by hand, then run `python scripts/seed.py` to sync triage rules.
+Edit it in the CareFlow admin page (saving, creating or activating re-syncs the triage rules) or by hand (then run
+`python scripts/seed.py` to sync them).
 Saving from the admin page rewrites the file **without comments**.
 
 ### Langfuse API keys

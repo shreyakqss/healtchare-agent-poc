@@ -217,6 +217,9 @@ async def upload_attachments(
 ):
     """Several files, each with its own kind (`kinds[i]` labels `files[i]`). Stored like single
     uploads; pre-screening is considered once, after the whole batch is in."""
+    # Each file counts against the same per-user budget as a single upload, so a batch cannot bypass it.
+    for _ in files:
+        rate_limits.enforce("attachment.upload", principal.user_id)
     case = case_for_principal(db, case_id, principal, allow_clinician=False)
     if len(files) != len(kinds):
         raise Unprocessable("Every file needs a document type.")
