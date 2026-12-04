@@ -93,101 +93,204 @@ flowchart LR
 
 ## Getting started
 
-**Prerequisites:** Docker, Node 20+, Python 3.12. Commands below are for macOS/Linux; on Windows activate the venv with
-`.\venv\Scripts\Activate.ps1` and use `copy` instead of `cp`.
+This takes a fresh clone to a running app, about 20 minutes, most of it waiting for containers. Every step ends with
+a check; don't move on until it passes. At the end you have an administrator, seven demo doctors across the six
+departments with office hours, and every login in the repo-root `.creds` file.
+
+> **Using Claude Code?** Open this repo and ask *"set up CareFlow from scratch"*. [CLAUDE.md](CLAUDE.md#first-time-setup-from-scratch)
+> has the same steps written for it, including the ones done here through admin screens. It asks you for the model API
+> key and the logins to create.
+
+### Prerequisites
+
+| Tool | Version | Check |
+|---|---|---|
+| Docker Desktop (or Docker Engine + Compose v2), running | any recent | `docker compose version` |
+| Python | 3.12 | `python3.12 --version` |
+| Node.js | 20 or newer | `node --version` |
+| An LLM API key | Anthropic (default) or any OpenAI-compatible API | |
+
+Commands are for macOS/Linux. On Windows (PowerShell): activate the venv with `.\venv\Scripts\Activate.ps1`, use
+`copy` instead of `cp`, and `py -3.12` instead of `python3.12`.
 
 ### Services and ports
 
 | Service | Address | Started by |
 |---|---|---|
 | Frontend | http://localhost:3000 | `npm run dev` |
-| Backend API | http://localhost:8000 (`/docs` OpenAPI UI, `/health`, `/ready`) | `uvicorn` |
-| CareFlow Postgres | `localhost:5435` (database `healthcare_agent`) | compose `db` |
+| Backend API | http://localhost:8000 (`/docs`, `/health`, `/ready`) | `uvicorn` |
+| CareFlow Postgres | `localhost:5435`, database `healthcare_agent` | compose `db` |
 | OpenEMR | http://localhost:8300 · https://localhost:8443 | compose `openemr` |
-| OpenEMR MariaDB | `localhost:3307` | compose `openemr-mariadb` (started with `openemr`) |
-| Keycloak | http://localhost:8500 (console at `/admin/`) | compose profile `auth` |
-| Langfuse | http://localhost:2000 | compose profile `tracing` (optional) |
+| OpenEMR MariaDB | `localhost:3307` | compose `openemr-mariadb` (starts with `openemr`) |
+| Keycloak | http://localhost:8500 (admin console at `/admin/`) | compose profile `auth` |
+| Langfuse (optional) | http://localhost:2000 | compose profile `tracing` |
 
-All ports bind to `127.0.0.1` only.
+All ports bind to `127.0.0.1` only. If one is taken, stop whatever uses it (`lsof -i :8000`) rather than changing
+ports: the URLs above are wired into the Keycloak realm, the OpenEMR client and the env files.
 
-### 1. Environment and containers
+### Step 1. Containers
 
 ```bash
-cp .env.example .env      # Docker passwords; change every one outside a laptop
+cp .env.example .env                 # container passwords; the defaults are fine on a laptop
 docker compose --profile auth up -d db openemr keycloak
+docker compose ps                    # db, openemr-mariadb, openemr, keycloak-db, keycloak
 ```
 
-Keycloak imports [`infra/keycloak/careflow-realm.json`](infra/keycloak/careflow-realm.json) on first boot. It creates
-the `careflow` realm, the `careflow-web` login client, the `careflow-admin` service client and the three roles, with
-no users. Its own console login is `admin` / `KEYCLOAK_ADMIN_PASSWORD`.
+OpenEMR installs itself on first boot, which takes **3-5 minutes**. Keycloak takes about a minute and imports
+[`infra/keycloak/careflow-realm.json`](infra/keycloak/careflow-realm.json): the `careflow` realm, the `careflow-web`
+login client, the `careflow-admin` service client and the roles `patient`, `clinician`, `admin`. No users.
 
-### 2. OpenEMR (once per fresh volume)
+**Check:**
+- http://localhost:8300 shows the OpenEMR login page, and `admin` / `OPENEMR_ADMIN_PASSWORD` (default `Careflow@2026`)
+  logs in.
+- http://localhost:8500/realms/careflow/.well-known/openid-configuration returns JSON.
 
-Compose enables the FHIR/REST APIs and the OAuth2 password grant and creates the OpenEMR admin `admin` /
-`OPENEMR_ADMIN_PASSWORD`. Log in at http://localhost:8300 to confirm it is up. Then register CareFlow as an API
-client (from `backend/`, once the venv in step 3 exists):
+### Step 2. Backend install and config
+
+```bash
+cd backend
+python3.12 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+In `backend/.env`:
+
+| Setting | Value |
+|---|---|
+| `AUTH_SESSION_SECRET` | Output of `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `ANTHROPIC_API_KEY` | Your key. `LLM_PROVIDER=anthropic` and `LLM_MODEL=claude-sonnet-5-5` are already set. For an OpenAI-compatible API, use the commented block instead. |
+| `OPENEMR_USERNAME` / `OPENEMR_PASSWORD` | Already `admin` / `Careflow@2026`; change if you changed `OPENEMR_ADMIN_PASSWORD` |
+| `OPENEMR_MYSQL_PASSWORD` | Already `Careflow@2026`; must match `OPENEMR_DB_PASSWORD` in the root `.env` |
+| `OPENEMR_CLIENT_ID` / `_SECRET` | Step 3 |
+| `KEYCLOAK_ADMIN_CLIENT_SECRET` | Step 4 |
+
+### Step 3. Register CareFlow with OpenEMR
+
+From `backend/` with the venv active:
 
 ```bash
 python scripts/openemr_register_client.py --out .env.openemr-client.json
 ```
 
-Then:
+1. Copy `client_id` and `client_secret` from `.env.openemr-client.json` into `backend/.env` as `OPENEMR_CLIENT_ID` and
+   `OPENEMR_CLIENT_SECRET`. The file holds a secret and is gitignored; keep it out of commits.
+2. In OpenEMR (http://localhost:8300, logged in as `admin`): **Administration → System → API Clients**, open
+   *CareFlow*, click **Enable Client**. New clients start disabled.
 
-1. Copy the client id and secret into `backend/.env` as `OPENEMR_CLIENT_ID` / `OPENEMR_CLIENT_SECRET`.
-2. In OpenEMR, go to **Administration → System → API Clients**, find *CareFlow* and click **Enable Client**. New
-   clients start disabled.
-3. Set `OPENEMR_USERNAME` / `OPENEMR_PASSWORD` to the OpenEMR user the backend acts as (the compose `admin` works
-   locally).
+OpenEMR fixes a client's scopes when it is registered. If a later change adds a scope (referrals added
+`user/transaction.*`), register a new client and replace both values. If the APIs are off on an older volume, enable
+them under **Administration → Config → Connectors**.
 
-If the APIs are off (for example, an older volume), enable them under **Administration → Config → Connectors**.
-OpenEMR fixes scopes at registration, so adding a capability later means registering a new client.
+### Step 4. Keycloak service client secret
 
-### 3. Backend
+The `careflow-admin` client creates patient and doctor logins. Its secret is generated on first boot:
 
-```bash
-cd backend
-python3.12 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
-```
+1. Open http://localhost:8500/admin/ and log in with `KEYCLOAK_ADMIN_USERNAME` / `KEYCLOAK_ADMIN_PASSWORD` (default
+   `admin` / `Careflow@2026`).
+2. Switch to the **careflow** realm, then **Clients → careflow-admin → Credentials**, and copy the client secret.
+3. Paste it into `backend/.env` as `KEYCLOAK_ADMIN_CLIENT_SECRET`.
 
-Fill in `backend/.env` (see [Configuration](#configuration)). At minimum, set:
-- `AUTH_SESSION_SECRET`: generate it with `python -c "import secrets; print(secrets.token_urlsafe(48))"`;
-- `KEYCLOAK_ADMIN_CLIENT_SECRET`: in Keycloak, **careflow realm → Clients → careflow-admin → Credentials**;
-- the `OPENEMR_*` values from step 2, and `OPENEMR_MYSQL_PASSWORD`;
-- the model: `LLM_PROVIDER`, `LLM_MODEL` and its API key.
-
-Then:
+### Step 5. Database and API
 
 ```bash
-python scripts/seed.py            # migrate the schema and sync the clinic's triage rules
+python scripts/seed.py               # creates the CareFlow tables (migrations) and syncs the clinic's triage rules
 uvicorn app.main:app --reload --no-access-log
 ```
 
-### 4. Frontend
+**Check** (in another terminal):
+- `curl localhost:8000/health` returns `{"status":"ok",...}`.
+- `curl localhost:8000/ready` returns `"database":"ok"` and `"hospital_system":"ok"`. If `hospital_system` is
+  `unavailable`, recheck step 3: the client is enabled, and the id, secret, username and password are right.
+
+### Step 6. Frontend
 
 ```bash
 cd frontend
 npm install
-cp .env.example .env.local        # BACKEND_URL, IDENTITY_PROVIDER_ORIGIN
+cp .env.example .env.local           # BACKEND_URL and IDENTITY_PROVIDER_ORIGIN; the defaults match this guide
 npm run dev
 ```
 
-Open http://localhost:3000.
+**Check:** http://localhost:3000 shows the home page with Patient, Doctor and Admin.
 
-### 5. Accounts
+### Step 7. Demo doctors
 
-| Role | How to get one |
+With the API set up (OpenEMR and Keycloak running, `backend/.env` complete), from `backend/`:
+
+```bash
+python scripts/seed_doctors.py --dry-run    # shows who would be created
+python scripts/seed_doctors.py
+```
+
+This creates seven doctors through the same code path as **Admin → Doctors → Add doctor**. Each is a real OpenEMR
+practitioner with a synthetic NPI and their department's specialty, office hours Monday-Saturday 09:00-13:00 and
+14:00-18:00 for the next 8 weeks, and a CareFlow login (role `clinician`):
+
+| Username | Department |
 |---|---|
-| **Patient** | Click **Patient** on the home page and register. CareFlow creates the login (`patient-xxxxxxxx`) and shows the password once. This needs `KEYCLOAK_ADMIN_CLIENT_SECRET`. |
-| **Administrator** | In Keycloak (realm `careflow`): **Users → Create user**, set a password (Temporary off), assign the realm role `admin`, and add the attribute `clinic_id=qss-demo-clinic`. The admin role gives no clinical access. |
-| **Doctor** | Sign in as the admin and use **Admin → Doctors → Add doctor**. In one step it creates the OpenEMR practitioner, their office hours and the Keycloak login (role `clinician`, with `clinic_id` and `hms_username`). Manual setup is in the [operator guide](docs/OPERATOR_GUIDE.md#5-how-doctors-are-set-up). |
+| `dr.asha.rao`, `dr.vikram.mehta` | General Medicine (the default department, where most visits land) |
+| `dr.neha.kapoor` | Cardiology |
+| `dr.arjun.iyer` | Pulmonology |
+| `dr.rohan.das` | Orthopedics |
+| `dr.meera.nair` | Dermatology |
+| `dr.kabir.singh` | ENT |
 
-Keycloak puts attributes in the token only at login, so sign out and in again after changing them. Keep test logins in
-the repo-root `.creds` file.
+Each gets its own random password, which is **appended to the repo-root `.creds` file**; nothing is printed. The same
+login works in CareFlow (Doctor) and in OpenEMR, and it is the password the "Confirm as" box asks for when the doctor
+signs. Rerunning skips doctors that already exist. Their hours run out after 8 weeks: extend them in
+**Admin → Doctors**.
 
-Next steps: walk the whole flow with [Manual end-to-end testing](docs/MANUAL_E2E_TESTING.md), or run
+**Adding more doctors:** sign in as the administrator (step 8) and use **Admin → Doctors → Add doctor**. Pick the
+department and specialty, set the hours, and choose a username and password (9+ characters, three of lowercase,
+uppercase, number, symbol). Add the new login to `.creds` yourself. To add one to the seeded set, add a line to
+`ROSTER` in [`backend/scripts/seed_doctors.py`](backend/scripts/seed_doctors.py) and rerun it.
+
+### Step 8. Administrator and patients
+
+| Role | How |
+|---|---|
+| **Administrator** | In the Keycloak console, realm **careflow**: **Users → Create user** (username e.g. `clinic.admin`). On the **Attributes** tab add `clinic_id` = `qss-demo-clinic`. On **Credentials**, set a password with *Temporary* off. On **Role mapping**, assign the realm role `admin`. Add it to `.creds`. The admin role manages the clinic and its doctors; it never opens a case. |
+| **Patient** | Click **Patient** on the home page and register. CareFlow creates the login (`patient-xxxxxxxx`) and shows the password once: add it to `.creds`. The identity form then creates the patient's OpenEMR record. |
+
+Keycloak puts attributes into the token only at login: after changing a user's attributes, sign out and in again.
+`.creds` is gitignored; keep every test login there.
+
+### Step 9. Try it end to end
+
+1. As a **patient**, describe a problem (e.g. "fever and a sore throat for 3 days"), answer the questions, and
+   optionally attach a report.
+2. When intake finishes, the visit is routed to a department and **a doctor is assigned automatically**: the one with
+   the earliest free time. The patient sees that doctor's time pre-selected and can pick another doctor or time; it
+   is booked on the doctor's OpenEMR calendar as soon as they confirm.
+3. The patient's **My visits** tab shows the department and the assigned doctor.
+4. Sign out, look up that doctor in `.creds`, and sign in as them (**Doctor** on the home page). The case is in their
+   worklist with the briefing, document summaries and AI differential. Signing the consultation report asks for the
+   same password.
+
+For a fuller walkthrough see [Manual end-to-end testing](docs/MANUAL_E2E_TESTING.md), or run
 `python scripts/smoke.py` to push one case through over HTTP.
+
+### Day to day
+
+| To | Run |
+|---|---|
+| Start everything | `docker compose --profile auth up -d db openemr keycloak`, then the backend (`source venv/bin/activate && uvicorn app.main:app --reload --no-access-log`) and the frontend (`npm run dev`) |
+| After pulling changes | `pip install -r requirements.txt` and `python scripts/seed.py` in `backend/`; `npm install` in `frontend/` |
+| Add the demo doctors again (e.g. after wiping volumes) | `python scripts/seed_doctors.py` in `backend/` |
+| Stop | `Ctrl+C` the backend and frontend, then `docker compose --profile auth stop` |
+| Wipe CareFlow cases (keeps OpenEMR and logins) | `python scripts/seed.py --reset`. **Destructive.** |
+| Wipe everything, back to step 1 | `docker compose --profile auth down -v`. **Destroys every volume**, including OpenEMR and Keycloak data. |
+
+### Optional extras
+
+- **Agent tracing.** `docker compose --profile tracing up -d`, create a project at http://localhost:2000, then set
+  `LANGFUSE_HOST=http://localhost:2000`, `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` in `backend/.env`. Leave them
+  unset otherwise, or every run logs export errors.
+- **Health-topic search** for patient questions: set `TAVILY_API_KEY`.
+- **Sample uploads** (synthetic X-ray, scanned lab report, prescription photo): keep them in a repo-root `test-files/`
+  folder, which is gitignored.
 
 ## Configuration
 
@@ -202,7 +305,7 @@ Next steps: walk the whole flow with [Manual end-to-end testing](docs/MANUAL_E2E
 | `OPENEMR_CLIENT_ID` / `_SECRET`, `OPENEMR_USERNAME` / `_PASSWORD` | OpenEMR API access |
 | `OPENEMR_MYSQL_*` | OpenEMR's MariaDB (`localhost:3307`), used only to provision doctors, office hours and bookings |
 | `LLM_PROVIDER` | `anthropic` (default) or `openai` (any OpenAI-compatible endpoint at `LLM_BASE_URL`) |
-| `LLM_MODEL`, `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | The model for every agent. Set `LLM_MODEL` explicitly: the code default is an OpenAI model. |
+| `LLM_MODEL`, `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | The model for every agent. The template sets `claude-sonnet-5-5`; always set `LLM_MODEL` explicitly, because the code default is an OpenAI model. |
 | `LLM_SUPPORTS_EFFORT` | `true` only for reasoning models (they reject `temperature`) |
 | `TAVILY_API_KEY` | Optional health-topic search for patient questions |
 | `LANGFUSE_HOST` / `_PUBLIC_KEY` / `_SECRET_KEY` | Optional tracing. Unset means no tracing. |
@@ -226,9 +329,10 @@ Edit it in **Admin → Configuration**, which re-syncs the rules on save, or by 
 | Where | Command | What it does |
 |---|---|---|
 | `backend/` | `uvicorn app.main:app --reload --no-access-log` | Run the API |
-| `backend/` | `python scripts/seed.py` | Migrate and sync triage rules. Run it after pulling model or rule changes. |
+| `backend/` | `python scripts/seed.py` | Apply migrations and sync triage rules. Safe to rerun; run it after pulling model or rule changes. |
 | `backend/` | `python scripts/seed.py --reset` | Drop all CareFlow tables first. **Destructive**, local demo only. |
 | `backend/` | `python scripts/migrate.py` | Apply migrations only |
+| `backend/` | `python scripts/seed_doctors.py [--dry-run]` | Create the seven demo doctors (skips existing ones) and append their logins to `.creds` |
 | `backend/` | `python scripts/smoke.py` | One case end to end over HTTP (API and OpenEMR running) |
 | `backend/` | `python scripts/cleanup_self_register_users.py [--confirm]` | Remove self-registered test patients and their cases (dry run without `--confirm`) |
 | `backend/` | `ruff check app tests scripts` · `pytest` · `alembic check` | Lint, tests, schema drift |
@@ -288,9 +392,14 @@ The full list, written for contributors, is in [CLAUDE.md](CLAUDE.md).
 
 | Symptom | Likely cause |
 |---|---|
+| http://localhost:8300 doesn't load right after `docker compose up` | OpenEMR is still installing; first boot takes 3-5 minutes (`docker compose logs -f openemr`) |
+| `/ready` says `hospital_system: unavailable` | The OpenEMR API client is not enabled, or `OPENEMR_CLIENT_ID` / `_SECRET` / `OPENEMR_USERNAME` / `_PASSWORD` are wrong |
+| Every AI feature says it is unavailable | `ANTHROPIC_API_KEY` missing, or `LLM_PROVIDER` and `LLM_MODEL` don't match (an OpenAI model with the Anthropic provider) |
 | Patient registration returns 500 | `KEYCLOAK_ADMIN_CLIENT_SECRET` not set |
 | Admin → Doctors says the account is not linked to a hospital | The admin's Keycloak user has no `clinic_id` attribute (sign out and in after adding it) |
 | A doctor is missing from routing | No NPI or facility in OpenEMR, or a specialty code no department maps |
+| Patient sees no times to book | No doctor in that department, or their office hours have run out: run `scripts/seed_doctors.py` or extend hours in Admin → Doctors |
+| `seed_doctors.py` says the hospital database is unreachable | OpenEMR's MariaDB isn't up, or `OPENEMR_MYSQL_*` in `backend/.env` is wrong |
 | Doctor signing fails with 401 / 403 | Wrong OpenEMR password (401), or `hms_username` doesn't match the OpenEMR username (403) |
 | Intake answers "the assistant is unavailable" | No model key, wrong `LLM_MODEL`, or the provider is down |
 | Tests connect to the wrong database | `DATABASE_URL` must point at port 5435 with compose |

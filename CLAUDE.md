@@ -11,35 +11,125 @@ against a real OpenEMR instance as the hospital system.
 
 ## Commands
 
-Backend. Run from `backend/` (venv at `backend/venv`, Python 3.12; imports are `app.*`):
+Backend, from `backend/` (venv at `backend/venv`, Python 3.12; imports are `app.*`). Activate with
+`source venv/bin/activate` (macOS/Linux) or `.\venv\Scripts\Activate.ps1` (Windows):
 
-```powershell
-.\venv\Scripts\Activate.ps1
-python scripts/seed.py --reset        # tables + triage-rule sync (the way to pick up a model change)
-uvicorn app.main:app --reload         # http://localhost:8000/docs
-pytest                                # unit + integration; integration needs DATABASE_URL
+```bash
+python scripts/seed.py                # apply migrations + sync triage rules; safe to rerun (picks up model changes)
+python scripts/seed.py --reset        # DESTRUCTIVE: drops every CareFlow table first. Ask before running it.
+uvicorn app.main:app --reload --no-access-log   # http://localhost:8000/docs, /health, /ready
+pytest                                # unit + integration; integration needs Postgres + OpenEMR
+CAREFLOW_LIVE_E2E=1 pytest tests/test_e2e_live.py -s   # opt-in, real models (spends quota)
+python scripts/seed_doctors.py        # the 7 demo doctors (Admin > Doctors path); skips existing; logins -> .creds
 python scripts/smoke.py               # end-to-end over HTTP, API + OpenEMR must be running
+ruff check app tests scripts
 ```
 
-There is no seeded demo data, no synthetic patient registry and no fake hospital system anywhere -
-including in the tests. Patients, practitioners, documents and the clinic's own name/address live in
-OpenEMR (`docker compose up -d openemr`); `scripts/smoke.py` is how
-you get a case end-to-end. The integration tests run against that same OpenEMR, registering real records,
-and are skipped with a reason when it is unreachable (`tests/conftest.py`). Only two things are ever
-stubbed: the intake LLM agents (quota) and, in a couple of tests, an HMS that deliberately fails so the
-degradation paths can be exercised.
-
-Frontend (from `frontend/`): `npm run dev` · `npm run build` · `npm run lint`.
+Frontend (from `frontend/`): `npm run dev` · `npm run lint` · `npx tsc --noEmit` · `npm run build`.
 Never run `next build` while `next dev` is live on the same `.next`.
 
-Postgres: `docker compose up -d db` or a local instance; this project owns the `healthcare_agent` database only.
-OpenEMR: `docker compose up -d openemr`, then register the OAuth client once
-(`python scripts/openemr_register_client.py`). `backend/.env` holds
-`DATABASE_URL`, the `OPENEMR_*` settings and the model settings: `LLM_PROVIDER=anthropic` (default) with
-`ANTHROPIC_API_KEY` and `LLM_MODEL=claude-sonnet-5-5`, or `LLM_PROVIDER=openai` with `OPENAI_API_KEY`/`LLM_BASE_URL`.
-agno 2.9 needs the 0.x `anthropic` SDK (pinned); 1.x+ rejects its arguments. If the model is unavailable,
-the transcript is preserved but no fact or completed field is guessed. Without
-OpenEMR the API still starts and serves existing cases, but intake cannot register or look up a patient.
+There is no seeded patient or case data, no synthetic patient registry and no fake hospital system anywhere -
+including in the tests. Patients, practitioners, documents and the clinic's own name/address live in
+OpenEMR; `scripts/smoke.py` or the patient page is how you get a case. The one seed is `scripts/seed_doctors.py`:
+it creates real OpenEMR practitioners plus their Keycloak logins through `doctor_onboarding_service.create` (the
+Admin > Doctors path), never a parallel roster. The integration tests run against that
+same OpenEMR, registering real records, and are skipped with a reason when it is unreachable (`tests/conftest.py`).
+Only two things are ever stubbed: the intake LLM agents (quota) and, in a couple of tests, an HMS that deliberately
+fails so the degradation paths can be exercised.
+
+`backend/.env` holds `DATABASE_URL`, the `OPENEMR_*` settings and the model settings: `LLM_PROVIDER=anthropic`
+(default) with `ANTHROPIC_API_KEY` and `LLM_MODEL=claude-sonnet-5-5`, or `LLM_PROVIDER=openai` with
+`OPENAI_API_KEY`/`LLM_BASE_URL`. agno 2.9 needs the 0.x `anthropic` SDK (pinned); 1.x+ rejects its arguments. If the
+model is unavailable, the transcript is preserved but no fact or completed field is guessed. Without OpenEMR the API
+still starts and serves existing cases, but intake cannot register or look up a patient.
+
+## First-time setup (from scratch)
+
+When asked to set the project up, run it, or get it working on a new machine, follow these steps in order. The
+human-facing version is README.md "Getting started"; keep the two in step. Every step starts by checking what already
+exists - a half-set-up machine is common - and ends with a check that must pass before moving on.
+
+Rules for the whole run:
+- **Never destroy existing state without asking**: no `docker compose down -v`, no `seed.py --reset`, no overwriting
+  an existing `backend/.env`, `.env` or `frontend/.env.local`. Fill in missing values in place instead.
+- **Secrets stay out of the chat.** Write client secrets, the session secret and API keys straight into the env files
+  with a script; don't echo them in output or summaries. Never commit `.env*`, `.creds` or
+  `backend/.env.openemr-client.json`.
+- **Ask the user** for the LLM API key (and provider if not Anthropic), and for the username/password of any login you
+  create. Record every login you create in the repo-root `.creds` file.
+- Test data only: OpenEMR here must never hold real patient records.
+
+1. **Prerequisites.** `docker compose version` (the daemon must be running; if `docker info` fails, ask the user to
+   start Docker Desktop), `python3.12 --version`, `node --version` (20+).
+2. **Containers.** `cp .env.example .env` only if `.env` is missing. Then
+   `docker compose --profile auth up -d db openemr keycloak`. First boot of OpenEMR takes 3-5 minutes: poll
+   `curl -s -o /dev/null -w '%{http_code}' http://localhost:8300/` until 200/302 (and
+   `docker compose logs --tail 20 openemr` if it takes longer). Keycloak is ready when
+   `curl -sf http://localhost:8500/realms/careflow/.well-known/openid-configuration` succeeds.
+3. **Backend install.** In `backend/`: create `venv` with Python 3.12 if missing, `pip install -r requirements.txt`,
+   `cp .env.example .env` if missing. Set `AUTH_SESSION_SECRET` (if empty) to `secrets.token_urlsafe(48)` and the
+   model key. The template already matches the compose defaults for `DATABASE_URL`, `OPENEMR_USERNAME`/`_PASSWORD`
+   and `OPENEMR_MYSQL_PASSWORD`; if the root `.env` changed those passwords, mirror them (URL-encode `@` as `%40` in
+   `DATABASE_URL`).
+4. **OpenEMR API client** (skip if `OPENEMR_CLIENT_ID` is set and `/ready` later reports the hospital system ok).
+   `python scripts/openemr_register_client.py --out .env.openemr-client.json`, then copy `client_id`/`client_secret`
+   into `OPENEMR_CLIENT_ID`/`OPENEMR_CLIENT_SECRET`. The new client starts **disabled**: ask the user to enable it
+   (OpenEMR → Administration → System → API Clients → CareFlow → Enable Client), or, with their OK, set it in
+   OpenEMR's database: first `SELECT client_id, client_name, is_enabled FROM oauth_clients` to confirm the row and
+   column, then `UPDATE oauth_clients SET is_enabled = 1 WHERE client_id = '<id>'` (via
+   `docker compose exec openemr-mariadb mysql -uopenemr -p<OPENEMR_DB_PASSWORD> openemr`). Scopes are fixed at
+   registration, so a client registered before a scope was added (e.g. `user/transaction.*` for referrals) must be
+   replaced by a new one.
+5. **Keycloak service secret** (skip if `KEYCLOAK_ADMIN_CLIENT_SECRET` is set). Read it through the admin REST API
+   with the bootstrap admin from the root `.env`:
+   ```bash
+   set -a; . ./.env; set +a            # from the repo root: KEYCLOAK_ADMIN_USERNAME / _PASSWORD
+   KC=http://localhost:8500
+   TOKEN=$(curl -s -d client_id=admin-cli -d username="$KEYCLOAK_ADMIN_USERNAME" -d password="$KEYCLOAK_ADMIN_PASSWORD" \
+     -d grant_type=password $KC/realms/master/protocol/openid-connect/token | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+   CID=$(curl -s -H "Authorization: Bearer $TOKEN" "$KC/admin/realms/careflow/clients?clientId=careflow-admin" \
+     | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')
+   curl -s -H "Authorization: Bearer $TOKEN" $KC/admin/realms/careflow/clients/$CID/client-secret   # {"value": ...}
+   ```
+   Write `value` into `KEYCLOAK_ADMIN_CLIENT_SECRET` without printing it.
+6. **Database + API.** `python scripts/seed.py` (never `--reset` here), then start uvicorn in the background. Check:
+   `curl -s localhost:8000/health` is `ok`, and `curl -s localhost:8000/ready` shows `"database":"ok"` and
+   `"hospital_system":"ok"`. A `SchemaDrift` error from seed means an old database without migration history: stop
+   and ask the user before touching it.
+7. **Frontend.** In `frontend/`: `npm install`, `cp .env.example .env.local` if missing, `npm run dev` in the
+   background. Check: `curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/` is 200.
+8. **Administrator login** (skip if the user has one). With the step-5 token, create it in realm `careflow` and give
+   it the realm role `admin` and the attribute `clinic_id` (the clinic YAML's file stem, `qss-demo-clinic` by
+   default):
+   ```bash
+   curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' $KC/admin/realms/careflow/users \
+     -d '{"username":"<name>","enabled":true,"attributes":{"clinic_id":["qss-demo-clinic"]},
+          "credentials":[{"type":"password","value":"<password>","temporary":false}]}'
+   UID_=$(curl -s -H "Authorization: Bearer $TOKEN" "$KC/admin/realms/careflow/users?username=<name>&exact=true" \
+     | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["id"])')
+   ROLE=$(curl -s -H "Authorization: Bearer $TOKEN" $KC/admin/realms/careflow/roles/admin)
+   curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     $KC/admin/realms/careflow/users/$UID_/role-mappings/realm -d "[$ROLE]"
+   ```
+   Add it to `.creds`.
+9. **Demo doctors.** `python scripts/seed_doctors.py --dry-run`, then `python scripts/seed_doctors.py`. It creates
+   seven doctors (two General Medicine, one each Cardiology, Pulmonology, Orthopedics, Dermatology, ENT) with
+   Mon-Sat 09:00-13:00/14:00-18:00 hours for 8 weeks, and appends their usernames and random passwords to `.creds`
+   (it prints none). It skips any that exist, so it is safe after a partial run; if it reports a failure, fix the
+   cause (usually `OPENEMR_MYSQL_*` or `KEYCLOAK_ADMIN_CLIENT_SECRET`) and rerun. Check: Admin > Doctors lists them,
+   or `curl -s localhost:8000/ready` stays ok and a patient intake gets a doctor assigned. More doctors: Admin >
+   Doctors > Add doctor in the app, or a new `ROSTER` line in the script and a rerun.
+10. **Patients are not created from the shell.** Tell the user to click **Patient** on the home page and register;
+    CareFlow shows the generated login once (they should add it to `.creds`).
+11. **Finish** by reporting what is running and where (the README "Services and ports" table), which logins exist
+    (point at `.creds`, don't paste passwords), and how to try it: register a patient, finish intake, see the
+    automatically assigned doctor under My visits, then sign in as that doctor from `.creds`. Mention anything still
+    left for the user (enabling the OpenEMR client). Optionally run `pytest` to confirm.
+
+To start an existing setup again: `docker compose --profile auth up -d db openemr keycloak`, then uvicorn and
+`npm run dev`. After pulling changes: `pip install -r requirements.txt` and `python scripts/seed.py`, then `npm install`.
+
+## Services
 
 Agent tracing: set `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` (plus `LANGFUSE_HOST` for a self-hosted
 instance) in `backend/.env` and every agno run - system prompt, chat history, tool calls, tool results,
