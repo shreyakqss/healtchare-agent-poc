@@ -14,6 +14,8 @@ psycopg2-binary==2.9.12
 # Agent layer
 agno==2.9.0
 openai==3.3.1
+# agno 2.9 targets the 0.x Messages API (temperature, beta output_format); 1.x+ rejects both.
+anthropic==0.125.0
 tavily-python==0.8.0
 
 # Agent tracing -> Langfuse over OTLP
@@ -24,11 +26,15 @@ opentelemetry-exporter-otlp-proto-http==1.44.0
 # Config, documents
 PyYAML==6.0.3
 pypdf==6.16.2
+fpdf2==2.9.0
 
 # OIDC token verification
 PyJWT[crypto]==2.13.0
 cryptography==50.0.0
 
+tzdata==2025.2  # IANA zones for ZoneInfo where the OS has none (Windows); system zones take precedence
+
 # Dev
 pytest==9.1.1
 PyMySQL==1.1.2
+bcrypt==4.3.0

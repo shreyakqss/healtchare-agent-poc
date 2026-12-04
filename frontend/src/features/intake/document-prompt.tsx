@@ -4,14 +4,15 @@ import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
 import { Icons } from "@/components/ui/icons";
-import { attachmentKindLabel } from "@/lib/constants";
+import { ATTACHMENT_ACCEPT, MAX_BATCH_FILES, MAX_UPLOAD_MB, attachmentKindLabel, uploadProblem } from "@/lib/constants";
 
 /** The clinic's required documents, asked for inside the conversation. Each one is satisfied
  * by a file or by an explicit skip - the same gate the backend enforces on intake completion.
  * Renders nothing once every required kind is resolved. */
 export function DocumentPrompt({ pendingKinds, onUpload, onSkip, onHide, busy, disabled }: {
   pendingKinds: string[];
-  onUpload: (file: File, kind: string) => void;
+  /** One or more files, all of the row's kind. */
+  onUpload: (files: File[], kind: string) => void;
   onSkip: (kind: string, reason?: string) => void;
   onHide: () => void;
   busy?: boolean;
@@ -19,6 +20,7 @@ export function DocumentPrompt({ pendingKinds, onUpload, onSkip, onHide, busy, d
 }) {
   const [skipDraft, setSkipDraft] = useState<string | null>(null);
   const [reason, setReason] = useState("");
+  const [errors, setErrors] = useState<Record<string, string | null>>({});
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   if (!pendingKinds.length) return null;
@@ -44,11 +46,18 @@ export function DocumentPrompt({ pendingKinds, onUpload, onSkip, onHide, busy, d
                 <span className="min-w-0 flex-1 truncate text-sm">{attachmentKindLabel(kind)}</span>
                 <input
                   ref={(el) => { inputRefs.current[kind] = el; }}
-                  type="file" className="sr-only" accept=".pdf,.txt,.md,.png,.jpg,.jpeg,.webp,.gif"
+                  type="file" multiple className="sr-only" accept={ATTACHMENT_ACCEPT}
                   onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) onUpload(f, kind);
+                    const files = Array.from(e.target.files ?? []);
                     e.target.value = "";
+                    if (!files.length) return;
+                    // Checked here so an oversized file is never sent; the row's kind labels them all.
+                    const tooBig = files.find(uploadProblem);
+                    const problem = files.length > MAX_BATCH_FILES
+                      ? `Choose at most ${MAX_BATCH_FILES} files at a time.`
+                      : tooBig ? `${tooBig.name} is over the ${MAX_UPLOAD_MB} MB limit.` : null;
+                    setErrors((m) => ({ ...m, [kind]: problem }));
+                    if (!problem) onUpload(files, kind);
                   }}
                 />
                 <Button type="button" size="sm" variant="secondary" loading={busy} disabled={disabled}
@@ -59,6 +68,7 @@ export function DocumentPrompt({ pendingKinds, onUpload, onSkip, onHide, busy, d
                   onClick={() => { setSkipDraft(skipDraft === kind ? null : kind); setReason(""); }}>
                   Skip
                 </Button>
+                {errors[kind] ? <p className="w-full text-xs text-danger">{errors[kind]}</p> : null}
                 {skipDraft === kind ? (
                   <div className="flex w-full items-center gap-2 pt-1">
                     <Input className="h-9" placeholder="Optional reason (e.g. don't have it with me)"

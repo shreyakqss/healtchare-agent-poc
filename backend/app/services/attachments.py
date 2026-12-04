@@ -90,6 +90,15 @@ def _validate(filename: str, size: int, kind: str) -> str:
     return ext
 
 
+def check(filename: str, size: int, kind: str) -> None:
+    """The same checks `store` applies, without storing - so a batch is refused whole, naming
+    the file, before any of it is written."""
+    try:
+        _validate(filename, size, kind)
+    except UploadRejected as exc:
+        raise UploadRejected(f"{filename}: {exc}") from None
+
+
 def _extract_text(path: Path, ext: str) -> str | None:
     try:
         if ext == ".pdf":

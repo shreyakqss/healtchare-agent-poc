@@ -1,5 +1,8 @@
 # Architecture
 
+This page is the map of the code: layout, layering rules and cross-cutting design. For what each feature does and
+how, see the [feature guides](README.md#features); for every endpoint, the [API reference](API.md).
+
 ## Backend (`backend/app`)
 
 ```
@@ -13,13 +16,33 @@ app/
   schemas/             request / response contracts (the frontend mirrors responses.py by hand)
   domain/              PURE rules, no DB / LLM / I/O:
                          triage_engine (the only thing that sets a priority), routing, intake_fields,
-                         lifecycle (status graph), demographics (age from birth date)
+                         lifecycle (status graph), demographics (age from birth date),
+                         scheduling (slots from office hours), provider (new-doctor validation rules)
   services/            orchestration with a DB session:
-                         intake_service      session, consent, identity form, streamed clinical turn loop
+                         intake_service      session, consent, identity form, streamed clinical turn loop,
+                                             early stop of the focused history
+                         intake_completion   how intake ended + when the patient may stop the questions
                          assistant_tools     scoped read-only references for patient questions
-                         attachment_service  upload (store + advisory kind check + HMS forward), skip
+                         emergency_service   red-flag stop: code-written ambulance advice
+                         attachments         file storage + validation + text extraction
+                         attachment_service  upload / batch upload (checked whole, prescreen once), skip
+                         file_read_service   AI reads of images/scans + summaries of typed documents
+                         prescreen_trigger   fire_if_ready(): claims the case and enqueues pre-screening
+                         appointment_service slot selection -> instant booking on the doctor's calendar
+                         slot_hold_service   one hold per case, unique per doctor + time: no double booking
+                         doctor_load         open cases per doctor: earliest-slot tie-break, blocks removal
                          review_service      clinician review -> APPROVED / REJECTED
-                         consultation_service consultation notes + the finalisation gate
+                         ai_diagnosis_service the AI differential (draft, accept/edit/reject, regenerate)
+                         doctor_assistant_service case-aware chat for the doctor; case_context()
+                         report_service      AI draft/edit of the consultation report (proposals only)
+                         consultation_service signed consultation notes + the finalisation gate
+                         report_pdf          released visit -> PDF: patient copy / full OPD record
+                         referral_service    doctor-to-doctor referral -> linked, booked visit
+                         visit_history       the account's completed visits (follow-ups)
+                         past_patients       a doctor's own past patients
+                         patient_directory   Admin > Patients: administrative fields only
+                         doctor_onboarding_service Admin > Doctors: OpenEMR user, hours, Keycloak login
+                         letterhead          the clinic letterhead used on screen and in PDFs
                          clinician_identity  per-action HMS login check -> 401
                          case_repo           read helpers + the intake completeness gate
                          workflow_jobs       leased PostgreSQL queue, retries, recovery worker
@@ -28,17 +51,21 @@ app/
                          pagination          stable cursor encoding and validation
                          hospital_config     YAML per clinic, active pointer, validation
                          triage_rules        YAML rules -> triage_rules table
-                         attachments         file storage + text extraction
                          audit, lifecycle    the only writers of AuditEvent / session.status
                          hms/                what CareFlow sends the HMS and how it degrades:
                            clinic (the facility = the clinic's identity), documents (push with
                            one retry), audit_forward (mirror audit notes), intake_sync
                            (approved-intake payload), roster (live doctors over YAML)
   agents/              agno Agents - one async function each, no persistence:
-                         fact_extractor, question_planner (streams), patient_assistant
-                         (grounded answers), answer_guard, discrepancy_checker,
-                         summary_writer, visit_reporter
+                         intake:     fact_extractor, question_planner (streams), clinical_interviewer
+                                     (focused history + sufficiency check), patient_assistant
+                                     (grounded answers), answer_guard, medication_extractor
+                         pre-screen: department_router, discrepancy_checker, file_reader,
+                                     summary_writer, diagnosis_writer
+                         doctor:     doctor_assistant, report_writer
+                         release:    visit_reporter
     tools/               external references with no case scope: approved health-source search
+                         (web_search, pubmed_search)
   workflows/           prescreen/finalize steps invoked by durable workflow jobs
   integrations/hms/    HMSClient protocol + get_hms() factory (use_hms() is the test seam)
                          openemr/        the only implementation: auth (OAuth2 + OIDC), scopes,
@@ -73,13 +100,19 @@ logic: every gate, side effect and audit write lives in a service. `integrations
 |---|---|---|
 | Turn understanding | typed facts, current-field response, optional patient question and scope | yes (failure leaves the turn unprocessed) |
 | Question planning | wording of the next question | yes (fallback: template). *Which* field and *when to stop* is code |
+| Focused history | the next history question, and whether the doctor has enough | yes (down: intake closes; fields left open close as `NOT_ASKED`) |
+| Early-stop check | is the history enough if the patient stops now | yes, advisory only (down: "unavailable", the patient may still stop) |
 | Patient question | answer from scope-selected records, clinic data or health sources | yes (fallback: explained boundary + next field) |
+| Urgency evaluation | priority, rule codes, evidence, emergency stop | **never** |
+| Department | which department sees the visit | yes, checked by `routing.accept_ai_pick` against clinic policy (fallback: keyword rules; rule `specialty_hint`, emergencies and follow-ups never go to the model) |
+| Doctor / slot | doctor list, slots, booking | **never** (live roster + office hours; the patient chooses) |
 | Discrepancy check | patient statement vs document / HMS record (clinician-facing flags) | yes (fallback: no flags) |
-| Urgency evaluation | priority, rule codes, evidence, warnings | **never** |
-| Care navigation | department / doctor / appointment type / HMS slot | **never** (keyword map + rule hint + live roster) |
+| File reads | what an uploaded image/scan shows; summary of typed documents | yes, clinician-only, labelled (failure: file marked `unavailable`) |
 | Briefing / visit summary | prose over recorded facts | yes (fallback: plain listing) |
-| Review | approve / edit / reject | human |
-| Care task | draft appointment request to the HMS | **never** |
+| Differential | suggested diagnoses for the doctor to accept, edit or reject | yes, clinician-only decision support |
+| Consultation report | draft or edit of report sections | yes, as proposals only; nothing is stored until the doctor signs |
+| Review / signing / release | approve / reject / sign / release | human (step-up HMS password) |
+| Care task | draft follow-up request | **never** (always `draft`) |
 
 Every agent raises `AgentUnavailable`; callers degrade to the documented fallback and record which path ran
 (`generated_by`, `planner`, `extraction.mode` in the audit payloads) so the UI can say "AI draft" vs "plain listing".
@@ -132,9 +165,16 @@ checks generated answers before delivery, and the same reply continues intake wi
 
 A required field is open until a row satisfies it. Each assistant question stores `asks_field`; the typed turn result
 decides whether the next message answered, denied, declined or did not answer it. Only the first three close the field,
-using a fact or one of three sentinels (`None reported by patient`, `Declined to answer`,
+using a fact or one of the sentinels (`None reported by patient`, `Declined to answer`,
 `Answered - see the intake transcript`). When turn understanding is unavailable, the transcript is preserved but no
-fact or field completion is guessed. `MAX_ASSISTANT_QUESTIONS` remains a backstop.
+fact or field completion is guessed. `MAX_ASSISTANT_QUESTIONS` remains a backstop; when intake ends with fields still
+open (that backstop, or `MAX_FAILED_TURNS` model failures in a row) they close as `Not asked - intake ended first`.
+
+Once the required fields are in, `clinical_interviewer` asks a focused history (at most
+`INTAKE_MAX_FOCUSED_QUESTIONS`) until it judges the doctor has enough. After `INTAKE_STOP_OFFER_AFTER` questions the
+patient may stop early: an advisory AI check runs, and the patient may bypass its warning. Every close writes a
+`ClinicalSummary(kind="intake_completion")` recording how intake ended. See
+[Registration and intake](features/01-registration-and-intake.md).
 
 Once `case_repo.ready_for_prescreen()` holds, CareFlow atomically enqueues a durable pre-screen job: every required
 field must be present and every required attachment kind uploaded or explicitly skipped. Leases recover abandoned jobs;
@@ -148,11 +188,14 @@ the canonical turn (what is stored), or a final `error` frame. `POST .../message
 ### The HMS boundary
 
 `HMSClient` is the whole contract (`integrations/hms/base.py`). CareFlow reads patients, practitioners, encounters,
-conditions, allergies, medications, and documents from OpenEMR. It writes patient registrations, approved clinical
-content, documents, and appointment requests; CareFlow-local workflow state, audit events, consent, rules, and agent
-traces do not cross that boundary. Appointment requests are always `proposed`/`requested`, never booked; only
-clinician-approved content is pushed, and every push is checkpointed and audited. OpenEMR does not accept an
+conditions, allergies, medications, office hours and documents from OpenEMR. It writes patient registrations,
+documents, the patient's confirmed booking (an "Office Visit" on the doctor's calendar, moved or cancelled with it),
+referral records (best effort), and at release the clinician-signed clinical content (`sync_reviewed_intake`).
+CareFlow-local workflow state, audit events, consent, rules, and agent traces do not cross that boundary. Post-visit
+follow-up care tasks stay `draft` requests. Chart writes are checkpointed and audited. OpenEMR does not accept an
 idempotency key, so an ambiguous remote success still requires reconciliation before this can be exactly-once.
+`integrations/hms/openemr/provisioning.py` is the only code that writes OpenEMR's database directly (doctors, their
+office hours, and the booking).
 
 ## Frontend (`frontend/src`)
 
