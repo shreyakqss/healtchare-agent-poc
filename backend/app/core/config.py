@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     TAVILY_API_KEY: str | None = None
 
     # Agent tracing (app/core/tracing.py). Both keys set = every agno run is exported.
-    # Self-hosted Langfuse listens on http://localhost:3000.
+    # Self-hosted Langfuse (compose profile `tracing`) is published on http://localhost:2000.
     LANGFUSE_HOST: str = "https://cloud.langfuse.com"
     LANGFUSE_PUBLIC_KEY: str | None = None
     LANGFUSE_SECRET_KEY: str | None = None
