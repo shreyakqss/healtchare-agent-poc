@@ -13,18 +13,20 @@ from sqlalchemy.orm import Session
 
 from app.agents import AgentUnavailable
 from app.agents.medication_extractor import extract as extract_medications
+from app.agents.medication_extractor import extract_from_file as extract_medications_from_file
 from app.core.errors import Conflict, Forbidden, Unprocessable
 from app.domain.lifecycle import TERMINAL
 from app.integrations.hms import get_hms
 from app.models import ClinicalDiscrepancy, MedicalAttachment, PatientCase
 from app.services import attachments as storage
-from app.services import audit, case_repo
+from app.services import audit, case_repo, file_read_service
 from app.services.hms import push_document_with_retry
 
 logger = logging.getLogger(__name__)
 
 ACTOR_ATTACHMENTS = "system:attachments"
 ACTOR_HMS_SYNC = "system:hms_sync"
+MAX_BATCH_FILES = 10
 
 
 def _assert_patient_upload_allowed(db: Session, case: PatientCase) -> None:
@@ -39,7 +41,8 @@ async def upload(db: Session, case: PatientCase, filename: str, content: bytes, 
     """Store the file, record it, flag a kind mismatch for the clinician (advisory only)
     and best-effort forward it to the linked HMS record. Never blocks the upload."""
     _assert_patient_upload_allowed(db, case)
-    stored = storage.store(case.id, filename, content, kind)
+    # PDF text extraction is CPU-bound and blocking: keep it off the event loop.
+    stored = await asyncio.to_thread(storage.store, case.id, filename, content, kind)
     row = MedicalAttachment(
         case_id=case.id, kind=kind, filename=stored.filename, mime_type=stored.mime_type,
         size_bytes=stored.size_bytes, storage_uri=stored.storage_uri, extracted_text=stored.extracted_text,
@@ -52,16 +55,14 @@ async def upload(db: Session, case: PatientCase, filename: str, content: bytes, 
     })
     db.flush()  # row.id is referenced by the records below
 
-    if kind == "prescription" and stored.extracted_text:
-        try:
-            candidates = (await extract_medications(stored.extracted_text)).medications
-        except AgentUnavailable as exc:
-            logger.warning("Medication extraction unavailable (%s)", type(exc).__name__)
-            candidates = []
+    if kind == "prescription":
+        # The intake assistant then asks the patient whether they take each one
+        # (case_repo.pending_medication_candidates); nothing becomes a fact without their answer.
+        candidates, source = await _prescription_medicines(stored.extracted_text, content, stored.mime_type)
         if candidates:
             row.extracted_medications = candidates
             audit.record(db, case.id, ACTOR_ATTACHMENTS, "attachment.medications_extracted",
-                         {"attachment_id": str(row.id), "count": len(candidates)})
+                         {"attachment_id": str(row.id), "count": len(candidates), "source": source})
 
     if storage.kind_mismatch_suspected(kind, stored.extracted_text):
         # Reuses ClinicalDiscrepancy (source_kind="document") rather than a new table.
@@ -92,6 +93,43 @@ async def upload(db: Session, case: PatientCase, filename: str, content: bytes, 
     db.commit()
     db.refresh(row)
     return row
+
+
+async def upload_many(
+    db: Session, case: PatientCase, items: list[tuple[str, bytes, str]], uploaded_by: str,
+) -> list[MedicalAttachment]:
+    """Several (filename, content, kind) uploads in one request. Every file is checked first,
+    so one bad file refuses the batch before anything is stored; each is then handled exactly
+    like a single `upload`. The caller fires pre-screening once, after the last file, so a
+    batch that resolves the last required document is read whole."""
+    _assert_patient_upload_allowed(db, case)
+    if not items:
+        raise Unprocessable("Choose at least one file.")
+    if len(items) > MAX_BATCH_FILES:
+        raise Unprocessable(f"Attach at most {MAX_BATCH_FILES} files at a time.")
+    for filename, content, kind in items:
+        storage.check(filename, len(content), kind)
+    return [await upload(db, case, filename, content, kind, uploaded_by) for filename, content, kind in items]
+
+
+async def _prescription_medicines(text: str | None, content: bytes, mime_type: str) -> tuple[list[str], str]:
+    """Medicine names on an uploaded prescription: from its text, else - a phone photo or a scan -
+    read by the model from the image, inside the FILE_READ_* limits and the same 30s cap as file
+    reads. Never blocks the upload: a failure or a file outside the limits gives none."""
+    try:
+        if text:
+            return (await extract_medications(text)).medications, "text"
+        if not file_read_service.readable_media(mime_type):
+            return [], "none"
+        sendable, _ = file_read_service.prepare(content, mime_type)
+        result = await asyncio.wait_for(extract_medications_from_file(sendable, mime_type),
+                                        file_read_service.READ_TIMEOUT_SECONDS)
+        return result.medications, "image"
+    except file_read_service.Skip as skip:
+        logger.info("Prescription not read (%s)", skip)
+    except (AgentUnavailable, TimeoutError) as exc:
+        logger.warning("Medication extraction unavailable (%s)", type(exc).__name__)
+    return [], "none"
 
 
 def skip(db: Session, case: PatientCase, kind: str, reason: str | None) -> None:

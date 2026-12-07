@@ -5,7 +5,7 @@ export const STATUS_LABEL: Record<CaseStatus, string> = {
   INGESTING: "Intake in progress",
   ANALYZING: "Pre-screening",
   NEEDS_REVIEW: "Awaiting review",
-  APPROVED: "Approved",
+  APPROVED: "Reviewed",
   COMPLETED: "Completed",
   REJECTED: "Rejected",
   FAILED: "Failed",
@@ -29,6 +29,7 @@ export const FIELD_LABEL: Record<string, string> = {
   allergy: "Allergies",
   contact_preference: "Contact preference",
   condition: "Condition",
+  negative: "Denies",
 };
 
 export const ACTOR_LABEL: Record<string, string> = {
@@ -55,6 +56,16 @@ export const ATTACHMENT_KINDS = [
   { id: "discharge_summary", label: "Discharge summary" },
   { id: "other", label: "Other document" },
 ] as const;
+
+/** Mirror backend `MAX_UPLOAD_MB` and `attachment_service.MAX_BATCH_FILES`; the server enforces both. */
+export const MAX_UPLOAD_MB = 5;
+export const MAX_BATCH_FILES = 10;
+export const ATTACHMENT_ACCEPT = ".pdf,.txt,.md,.png,.jpg,.jpeg,.webp,.gif";
+
+/** Why a file cannot be attached, checked before upload so a large file is not sent at all. */
+export function uploadProblem(file: File): string | null {
+  return file.size > MAX_UPLOAD_MB * 1024 * 1024 ? `Over the ${MAX_UPLOAD_MB} MB limit` : null;
+}
 
 export function attachmentKindLabel(kind: string): string {
   return ATTACHMENT_KINDS.find((k) => k.id === kind)?.label ?? kind;
